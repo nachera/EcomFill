@@ -1,12 +1,22 @@
 // EcomFill main thread. This file is the only code with access to the Figma document.
 // The UI iframe in ui.html talks to this thread through plugin messages.
 
+type StoredProduct = {
+  id: string;
+  name: string;
+  price: string;
+  category: string;
+  description: string;
+  imageHash?: unknown;
+};
+
 type Product = {
   id: string;
   name: string;
   price: string;
   category: string;
   description: string;
+  imageHash: string | null;
 };
 
 type ProductInput = {
@@ -35,17 +45,25 @@ type UiToMainMessage =
   | { type: 'close-plugin' }
   | { type: 'create-product'; product: ProductInput }
   | { type: 'delete-product'; id: string }
-  | { type: 'import-csv'; csv: string };
+  | { type: 'import-csv'; csv: string }
+  | { type: 'set-product-image'; id: string; bytes: Uint8Array }
+  | { type: 'remove-product-image'; id: string };
 
 type MainToUiMessage =
   | { type: 'plugin-ready' }
   | { type: 'catalog-updated'; products: Product[] }
   | { type: 'catalog-error'; message: string }
-  | { type: 'import-result'; imported: number; skipped: SkippedCsvRow[]; error?: string };
+  | { type: 'import-result'; imported: number; skipped: SkippedCsvRow[]; error?: string }
+  | { type: 'product-image'; id: string; bytes: Uint8Array | null }
+  | { type: 'image-error'; id: string; message: string };
 
 const UI_WIDTH = 360;
 const UI_HEIGHT = 640;
 const CATALOG_KEY = 'catalog';
+const IMAGE_LIBRARY_KEY = 'imageLibraryNodeId';
+const IMAGE_LIBRARY_ROLE = 'image-library';
+const PRODUCT_ID_KEY = 'productId';
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
 figma.showUI(__html__, {
   width: UI_WIDTH,
@@ -57,7 +75,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function isProduct(value: unknown): value is Product {
+function isStoredProduct(value: unknown): value is StoredProduct {
   if (!isRecord(value)) {
     return false;
   }
@@ -105,7 +123,24 @@ function isUiMessage(value: unknown): value is UiToMainMessage {
     return typeof value.csv === 'string';
   }
 
+  if (value.type === 'set-product-image') {
+    return typeof value.id === 'string' && value.bytes instanceof Uint8Array;
+  }
+
+  if (value.type === 'remove-product-image') {
+    return typeof value.id === 'string';
+  }
+
   return false;
+}
+
+function normalizeImageHash(value: unknown): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+
+  const hash = value.trim();
+  return hash === '' ? null : hash;
 }
 
 function readCatalog(): Product[] {
@@ -120,12 +155,13 @@ function readCatalog(): Product[] {
       return [];
     }
 
-    return parsed.filter(isProduct).map((product) => ({
+    return parsed.filter(isStoredProduct).map((product) => ({
       id: product.id,
       name: product.name,
       price: product.price,
       category: product.category,
       description: product.description,
+      imageHash: normalizeImageHash(product.imageHash),
     }));
   } catch {
     return [];
@@ -362,6 +398,7 @@ function importCsv(csv: string): void {
     price: input.price,
     category: input.category,
     description: input.description,
+    imageHash: null,
   }));
   const nextProducts = [...importedProducts, ...existingProducts];
 
@@ -374,6 +411,277 @@ function importCsv(csv: string): void {
 
   postImportResult(importedProducts.length, skipped);
   postToUi({ type: 'catalog-updated', products: nextProducts });
+}
+
+function imageFill(hash: string): ImagePaint {
+  return { type: 'IMAGE', imageHash: hash, scaleMode: 'FILL' };
+}
+
+async function findLibrary(): Promise<FrameNode | null> {
+  const storedId = figma.root.getPluginData(IMAGE_LIBRARY_KEY);
+  if (!storedId) {
+    return null;
+  }
+
+  const node = await figma.getNodeByIdAsync(storedId);
+  if (!node || node.type !== 'FRAME' || node.getPluginData('role') !== IMAGE_LIBRARY_ROLE) {
+    return null;
+  }
+
+  const parent = node.parent;
+  if (parent && parent.type === 'PAGE') {
+    await parent.loadAsync();
+  }
+
+  return node;
+}
+
+async function ensureLibrary(): Promise<FrameNode> {
+  const existing = await findLibrary();
+  if (existing) {
+    return existing;
+  }
+
+  const frame = figma.createFrame();
+  frame.name = 'EcomFill images';
+  frame.resize(1, 1);
+  frame.x = 0;
+  frame.y = 0;
+  frame.fills = [];
+  frame.clipsContent = true;
+  frame.visible = false;
+  frame.expanded = false;
+  frame.setPluginData('role', IMAGE_LIBRARY_ROLE);
+
+  try {
+    figma.currentPage.insertChild(0, frame);
+    figma.root.setPluginData(IMAGE_LIBRARY_KEY, frame.id);
+  } catch (error) {
+    frame.remove();
+    throw error;
+  }
+
+  frame.locked = true;
+  return frame;
+}
+
+function findAnchor(library: FrameNode, productId: string): RectangleNode | null {
+  const anchor = library.children.find((child) => {
+    return child.type === 'RECTANGLE' && child.getPluginData(PRODUCT_ID_KEY) === productId;
+  });
+
+  return anchor && anchor.type === 'RECTANGLE' ? anchor : null;
+}
+
+function paintAnchor(rect: RectangleNode, hash: string): void {
+  const wasLocked = rect.locked;
+  rect.locked = false;
+  rect.fills = [imageFill(hash)];
+  rect.locked = wasLocked;
+}
+
+async function removeAnchor(productId: string): Promise<void> {
+  const library = await findLibrary();
+  if (!library) {
+    return;
+  }
+
+  const anchor = findAnchor(library, productId);
+  if (!anchor) {
+    return;
+  }
+
+  const libraryWasLocked = library.locked;
+  library.locked = false;
+  anchor.locked = false;
+  anchor.remove();
+  library.locked = libraryWasLocked;
+}
+
+async function attachImage(productId: string, hash: string): Promise<{ rect: RectangleNode; created: boolean }> {
+  const library = await ensureLibrary();
+  const existing = findAnchor(library, productId);
+  if (existing) {
+    paintAnchor(existing, hash);
+    return { rect: existing, created: false };
+  }
+
+  const rect = figma.createRectangle();
+  rect.name = 'EcomFill image';
+  rect.visible = false;
+  rect.resize(1, 1);
+  rect.fills = [imageFill(hash)];
+  rect.setPluginData(PRODUCT_ID_KEY, productId);
+
+  const libraryWasLocked = library.locked;
+  try {
+    library.locked = false;
+    library.appendChild(rect);
+    rect.locked = true;
+  } catch (error) {
+    rect.remove();
+    throw error;
+  } finally {
+    library.locked = libraryWasLocked;
+  }
+
+  return { rect, created: true };
+}
+
+function restoreAnchor(rect: RectangleNode, previousHash: string | null, created: boolean): void {
+  if (created || !previousHash) {
+    const parent = rect.parent;
+    if (parent && parent.type === 'FRAME') {
+      parent.locked = false;
+    }
+    rect.locked = false;
+    rect.remove();
+    if (parent && parent.type === 'FRAME') {
+      parent.locked = true;
+    }
+    return;
+  }
+
+  paintAnchor(rect, previousHash);
+}
+
+async function setProductImage(productId: string, bytes: Uint8Array): Promise<void> {
+  const products = readCatalog();
+  const product = products.find((item) => item.id === productId);
+  if (!product) {
+    postToUi({ type: 'image-error', id: productId, message: 'Could not find that product.' });
+    return;
+  }
+
+  if (bytes.byteLength === 0) {
+    postToUi({ type: 'image-error', id: productId, message: 'Use a PNG, JPEG, or GIF.' });
+    return;
+  }
+
+  if (bytes.byteLength > MAX_IMAGE_BYTES) {
+    postToUi({ type: 'image-error', id: productId, message: 'The image is too large.' });
+    return;
+  }
+
+  let image: Image;
+  try {
+    image = figma.createImage(bytes);
+  } catch {
+    postToUi({ type: 'image-error', id: productId, message: 'Use a PNG, JPEG, or GIF.' });
+    return;
+  }
+
+  const previousHash = product.imageHash;
+  let anchor: { rect: RectangleNode; created: boolean } | null = null;
+  try {
+    anchor = await attachImage(productId, image.hash);
+  } catch {
+    postToUi({ type: 'image-error', id: productId, message: 'Could not save the image.' });
+    return;
+  }
+
+  const nextProducts = products.map((item) => {
+    if (item.id !== productId) {
+      return item;
+    }
+    return { ...item, imageHash: image.hash };
+  });
+
+  try {
+    writeCatalog(nextProducts);
+  } catch {
+    restoreAnchor(anchor.rect, previousHash, anchor.created);
+    postToUi({ type: 'image-error', id: productId, message: 'Could not save the catalog.' });
+    return;
+  }
+
+  postToUi({ type: 'product-image', id: productId, bytes });
+  postToUi({ type: 'catalog-updated', products: nextProducts });
+}
+
+async function removeProductImage(productId: string): Promise<void> {
+  const products = readCatalog();
+  const product = products.find((item) => item.id === productId);
+  if (!product) {
+    postToUi({ type: 'image-error', id: productId, message: 'Could not find that product.' });
+    return;
+  }
+
+  if (!product.imageHash) {
+    postToUi({ type: 'product-image', id: productId, bytes: null });
+    return;
+  }
+
+  const nextProducts = products.map((item) => {
+    if (item.id !== productId) {
+      return item;
+    }
+    return { ...item, imageHash: null };
+  });
+
+  try {
+    writeCatalog(nextProducts);
+  } catch {
+    postToUi({ type: 'image-error', id: productId, message: 'Could not save the catalog.' });
+    return;
+  }
+
+  try {
+    await removeAnchor(productId);
+  } catch {
+    // The catalog already has no image. The hidden anchor can be removed later.
+  }
+
+  postToUi({ type: 'product-image', id: productId, bytes: null });
+  postToUi({ type: 'catalog-updated', products: nextProducts });
+}
+
+async function publishImagePreviews(products: Product[]): Promise<void> {
+  const missingIds: string[] = [];
+
+  for (const product of products) {
+    if (!product.imageHash) {
+      continue;
+    }
+
+    const image = figma.getImageByHash(product.imageHash);
+    if (!image) {
+      missingIds.push(product.id);
+      postToUi({ type: 'product-image', id: product.id, bytes: null });
+      continue;
+    }
+
+    try {
+      const bytes = await image.getBytesAsync();
+      postToUi({ type: 'product-image', id: product.id, bytes });
+    } catch {
+      postToUi({ type: 'image-error', id: product.id, message: 'Could not load the image.' });
+    }
+  }
+
+  if (missingIds.length === 0) {
+    return;
+  }
+
+  const latestProducts = readCatalog();
+  const nextProducts = latestProducts.map((product) => {
+    if (!missingIds.includes(product.id)) {
+      return product;
+    }
+
+    const original = products.find((item) => item.id === product.id);
+    if (!original || product.imageHash !== original.imageHash) {
+      return product;
+    }
+
+    return { ...product, imageHash: null };
+  });
+
+  try {
+    writeCatalog(nextProducts);
+  } catch {
+    return;
+  }
 }
 
 function createProduct(input: ProductInput): void {
@@ -389,6 +697,7 @@ function createProduct(input: ProductInput): void {
     price: input.price.trim(),
     category: input.category.trim(),
     description: input.description.trim(),
+    imageHash: null,
   };
   const products = [product, ...readCatalog()];
 
@@ -402,11 +711,12 @@ function createProduct(input: ProductInput): void {
   postToUi({ type: 'catalog-updated', products });
 }
 
-function deleteProduct(id: string): void {
+async function deleteProduct(id: string): Promise<void> {
   const products = readCatalog();
+  const removed = products.find((product) => product.id === id);
   const nextProducts = products.filter((product) => product.id !== id);
 
-  if (nextProducts.length === products.length) {
+  if (!removed) {
     postToUi({ type: 'catalog-updated', products });
     return;
   }
@@ -418,6 +728,14 @@ function deleteProduct(id: string): void {
     return;
   }
 
+  if (removed.imageHash) {
+    try {
+      await removeAnchor(id);
+    } catch {
+      // The product is already gone from the catalog. A leftover hidden anchor can be cleaned up later.
+    }
+  }
+
   postToUi({ type: 'catalog-updated', products: nextProducts });
 }
 
@@ -427,8 +745,10 @@ figma.ui.onmessage = (message: unknown) => {
   }
 
   if (message.type === 'ui-ready') {
+    const products = readCatalog();
     postToUi({ type: 'plugin-ready' });
-    postToUi({ type: 'catalog-updated', products: readCatalog() });
+    postToUi({ type: 'catalog-updated', products });
+    void publishImagePreviews(products);
     return;
   }
 
@@ -447,5 +767,15 @@ figma.ui.onmessage = (message: unknown) => {
     return;
   }
 
-  deleteProduct(message.id);
+  if (message.type === 'set-product-image') {
+    void setProductImage(message.id, message.bytes);
+    return;
+  }
+
+  if (message.type === 'remove-product-image') {
+    void removeProductImage(message.id);
+    return;
+  }
+
+  void deleteProduct(message.id);
 };
