@@ -9,6 +9,9 @@
       --muted: #6b7280;
       --border: #e5e7eb;
       --accent: #6d28d9;
+      --accent-strong: #5b21b6;
+      --error: #b91c1c;
+      --tag: #f3f4f6;
     }
 
     * {
@@ -83,6 +86,84 @@
       color: var(--accent);
     }
 
+    .panel {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .product-form {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 16px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .required {
+      color: var(--accent);
+    }
+
+    input,
+    textarea {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+      font-weight: 400;
+    }
+
+    textarea {
+      min-height: 52px;
+      resize: vertical;
+    }
+
+    input:focus,
+    textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .field-error {
+      margin: -4px 0 0;
+      color: var(--error);
+      font-size: 11px;
+      font-weight: 400;
+    }
+
+    .button-primary {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .button-primary:hover {
+      border-color: var(--accent-strong);
+      background: var(--accent-strong);
+      color: #ffffff;
+    }
+
+    .catalog {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      padding: 12px 16px 16px;
+    }
+
     .empty {
       flex: 1;
       display: flex;
@@ -90,7 +171,7 @@
       align-items: center;
       justify-content: center;
       text-align: center;
-      padding: 24px 28px;
+      padding: 24px 12px;
     }
 
     .empty h2 {
@@ -103,6 +184,80 @@
       margin: 0;
       max-width: 220px;
       color: var(--muted);
+    }
+
+    .product-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .product {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+
+    .product-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .product-name {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .product-price {
+      margin: 0;
+      color: var(--accent);
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .product-category {
+      display: inline-block;
+      margin: 8px 0 0;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: var(--tag);
+      color: var(--muted);
+      font-size: 10px;
+      font-weight: 600;
+    }
+
+    .product-description {
+      margin: 6px 0 0;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .product-footer {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 8px;
+    }
+
+    .product-delete {
+      border-color: transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 0;
+      font-size: 11px;
+    }
+
+    .product-delete:hover {
+      border-color: transparent;
+      background: transparent;
+      color: var(--accent);
     }
   </style>
 </head>
@@ -117,20 +272,177 @@
     </div>
     <button id="close-plugin" type="button">Close</button>
   </header>
-  <section class="empty">
-    <h2>Your catalog will live here</h2>
-    <p>Products you add in EcomFill will appear in this panel.</p>
-  </section>
+  <main class="panel">
+    <form id="product-form" class="product-form">
+      <label>
+        Name <span class="required" aria-hidden="true">*</span>
+        <input id="product-name" name="name" type="text" autocomplete="off">
+      </label>
+      <p id="name-error" class="field-error" hidden></p>
+      <label>
+        Price
+        <input id="product-price" name="price" type="text" autocomplete="off">
+      </label>
+      <label>
+        Category
+        <input id="product-category" name="category" type="text" autocomplete="off">
+      </label>
+      <label>
+        Description
+        <textarea id="product-description" name="description" rows="2"></textarea>
+      </label>
+      <button id="add-product" class="button-primary" type="submit">Add product</button>
+    </form>
+    <section class="catalog" aria-label="Catalog">
+      <div id="empty-state" class="empty">
+        <h2>Your catalog will live here</h2>
+        <p>Products you add in EcomFill will appear in this panel.</p>
+      </div>
+      <ul id="product-list" class="product-list" hidden></ul>
+    </section>
+  </main>
   <script>
     const closeButton = document.getElementById('close-plugin');
+    const productForm = document.getElementById('product-form');
+    const nameInput = document.getElementById('product-name');
+    const priceInput = document.getElementById('product-price');
+    const categoryInput = document.getElementById('product-category');
+    const descriptionInput = document.getElementById('product-description');
+    const nameError = document.getElementById('name-error');
+    const emptyState = document.getElementById('empty-state');
+    const productList = document.getElementById('product-list');
+
+    let pendingCreate = false;
 
     function postToMain(message) {
       parent.postMessage({ pluginMessage: message }, '*');
     }
 
+    function fieldValue(input) {
+      return input ? input.value : '';
+    }
+
+    function setNameError(message) {
+      if (!nameError || !nameInput) {
+        return;
+      }
+
+      if (!message) {
+        nameError.hidden = true;
+        nameError.textContent = '';
+        nameInput.removeAttribute('aria-invalid');
+        return;
+      }
+
+      nameError.hidden = false;
+      nameError.textContent = message;
+      nameInput.setAttribute('aria-invalid', 'true');
+    }
+
+    function clearForm() {
+      if (productForm) {
+        productForm.reset();
+      }
+      setNameError('');
+    }
+
+    function renderProducts(products) {
+      if (!productList || !emptyState) {
+        return;
+      }
+
+      productList.replaceChildren();
+      const hasProducts = products.length > 0;
+      emptyState.hidden = hasProducts;
+      productList.hidden = !hasProducts;
+
+      products.forEach((product) => {
+        const item = document.createElement('li');
+        item.className = 'product';
+
+        const top = document.createElement('div');
+        top.className = 'product-top';
+
+        const name = document.createElement('h3');
+        name.className = 'product-name';
+        name.textContent = product.name;
+        top.appendChild(name);
+
+        if (product.price) {
+          const price = document.createElement('p');
+          price.className = 'product-price';
+          price.textContent = product.price;
+          top.appendChild(price);
+        }
+
+        item.appendChild(top);
+
+        if (product.category) {
+          const category = document.createElement('p');
+          category.className = 'product-category';
+          category.textContent = product.category;
+          item.appendChild(category);
+        }
+
+        if (product.description) {
+          const description = document.createElement('p');
+          description.className = 'product-description';
+          description.textContent = product.description;
+          item.appendChild(description);
+        }
+
+        const footer = document.createElement('div');
+        footer.className = 'product-footer';
+        const deleteButton = document.createElement('button');
+        deleteButton.type = 'button';
+        deleteButton.className = 'product-delete';
+        deleteButton.textContent = 'Delete';
+        deleteButton.addEventListener('click', () => {
+          postToMain({ type: 'delete-product', id: product.id });
+        });
+        footer.appendChild(deleteButton);
+        item.appendChild(footer);
+        productList.appendChild(item);
+      });
+    }
+
     if (closeButton) {
       closeButton.addEventListener('click', () => {
         postToMain({ type: 'close-plugin' });
+      });
+    }
+
+    if (nameInput) {
+      nameInput.addEventListener('input', () => {
+        if (nameInput.value.trim()) {
+          setNameError('');
+        }
+      });
+    }
+
+    if (productForm) {
+      productForm.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const name = fieldValue(nameInput).trim();
+        if (!name) {
+          setNameError('Name is required.');
+          if (nameInput) {
+            nameInput.focus();
+          }
+          return;
+        }
+
+        setNameError('');
+        pendingCreate = true;
+        postToMain({
+          type: 'create-product',
+          product: {
+            name: fieldValue(nameInput),
+            price: fieldValue(priceInput),
+            category: fieldValue(categoryInput),
+            description: fieldValue(descriptionInput),
+          },
+        });
       });
     }
 
@@ -142,6 +454,22 @@
 
       if (pluginMessage.type === 'plugin-ready') {
         document.body.dataset.connected = 'true';
+        return;
+      }
+
+      if (pluginMessage.type === 'catalog-updated') {
+        const products = Array.isArray(pluginMessage.products) ? pluginMessage.products : [];
+        renderProducts(products);
+        if (pendingCreate) {
+          clearForm();
+          pendingCreate = false;
+        }
+        return;
+      }
+
+      if (pluginMessage.type === 'catalog-error') {
+        pendingCreate = false;
+        setNameError(pluginMessage.message || 'Could not save the catalog.');
       }
     });
 
