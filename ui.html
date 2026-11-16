@@ -234,10 +234,56 @@
       font-weight: 600;
     }
 
+    .import-block {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .import-hint {
+      margin: 0;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 400;
+    }
+
+    .import-summary {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    .import-summary-text {
+      margin: 0;
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .import-summary-text.is-error {
+      color: var(--error);
+      font-weight: 400;
+    }
+
+    .import-skipped {
+      margin: 6px 0 0;
+      padding: 0;
+      list-style: none;
+      max-height: 72px;
+      overflow: auto;
+    }
+
+    .import-skipped li {
+      color: var(--error);
+      font-size: 11px;
+      font-weight: 400;
+    }
+
     .product-description {
       margin: 6px 0 0;
       color: var(--muted);
       font-size: 11px;
+      white-space: pre-wrap;
+      overflow-wrap: break-word;
     }
 
     .product-footer {
@@ -292,6 +338,15 @@
         <textarea id="product-description" name="description" rows="2"></textarea>
       </label>
       <button id="add-product" class="button-primary" type="submit">Add product</button>
+      <div class="import-block">
+        <button id="import-csv" type="button">Import CSV</button>
+        <input id="csv-file" type="file" accept=".csv,text/csv" hidden>
+        <p class="import-hint">Columns: name, price, category, description.</p>
+        <div id="import-summary" class="import-summary" hidden>
+          <p id="import-summary-text" class="import-summary-text"></p>
+          <ul id="import-skipped" class="import-skipped"></ul>
+        </div>
+      </div>
     </form>
     <section class="catalog" aria-label="Catalog">
       <div id="empty-state" class="empty">
@@ -311,6 +366,11 @@
     const nameError = document.getElementById('name-error');
     const emptyState = document.getElementById('empty-state');
     const productList = document.getElementById('product-list');
+    const importButton = document.getElementById('import-csv');
+    const csvInput = document.getElementById('csv-file');
+    const importSummary = document.getElementById('import-summary');
+    const importSummaryText = document.getElementById('import-summary-text');
+    const importSkipped = document.getElementById('import-skipped');
 
     let pendingCreate = false;
 
@@ -406,6 +466,84 @@
       });
     }
 
+    function renderImportResult(result) {
+      if (!importSummary || !importSummaryText || !importSkipped) {
+        return;
+      }
+
+      const imported = typeof result.imported === 'number' ? result.imported : 0;
+      const skipped = Array.isArray(result.skipped) ? result.skipped : [];
+      const error = typeof result.error === 'string' ? result.error : '';
+
+      importSummary.hidden = false;
+      importSkipped.replaceChildren();
+      importSummaryText.classList.toggle('is-error', error !== '');
+
+      if (error) {
+        importSummaryText.textContent = error;
+        return;
+      }
+
+      const productWord = imported === 1 ? 'product' : 'products';
+      const rowWord = skipped.length === 1 ? 'row' : 'rows';
+      importSummaryText.textContent = skipped.length > 0
+        ? `Imported ${imported} ${productWord}. Skipped ${skipped.length} ${rowWord}.`
+        : `Imported ${imported} ${productWord}.`;
+
+      skipped.forEach((item) => {
+        if (!item || typeof item.row !== 'number' || typeof item.reason !== 'string') {
+          return;
+        }
+
+        const row = document.createElement('li');
+        row.textContent = `Row ${item.row}: ${item.reason}`;
+        importSkipped.appendChild(row);
+      });
+    }
+
+    function readCsvFile(file) {
+      const reader = new FileReader();
+
+      reader.onload = () => {
+        if (typeof reader.result !== 'string') {
+          renderImportResult({
+            imported: 0,
+            skipped: [],
+            error: 'The CSV file could not be read.',
+          });
+          return;
+        }
+
+        postToMain({ type: 'import-csv', csv: reader.result });
+      };
+
+      reader.onerror = () => {
+        renderImportResult({
+          imported: 0,
+          skipped: [],
+          error: 'The CSV file could not be read.',
+        });
+      };
+
+      reader.readAsText(file, 'UTF-8');
+    }
+
+    if (importButton && csvInput) {
+      importButton.addEventListener('click', () => {
+        csvInput.click();
+      });
+
+      csvInput.addEventListener('change', () => {
+        const file = csvInput.files && csvInput.files[0];
+        csvInput.value = '';
+        if (!file) {
+          return;
+        }
+
+        readCsvFile(file);
+      });
+    }
+
     if (closeButton) {
       closeButton.addEventListener('click', () => {
         postToMain({ type: 'close-plugin' });
@@ -464,6 +602,11 @@
           clearForm();
           pendingCreate = false;
         }
+        return;
+      }
+
+      if (pluginMessage.type === 'import-result') {
+        renderImportResult(pluginMessage);
         return;
       }
 

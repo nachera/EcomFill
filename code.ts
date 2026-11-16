@@ -16,16 +16,32 @@ type ProductInput = {
   description: string;
 };
 
+type SkippedCsvRow = {
+  row: number;
+  reason: string;
+};
+
+type CsvDelimiter = ',' | ';';
+
+type CsvRecord = {
+  startLine: number;
+  fields: string[];
+};
+
+type CsvParseResult = { records: CsvRecord[] } | { error: string };
+
 type UiToMainMessage =
   | { type: 'ui-ready' }
   | { type: 'close-plugin' }
   | { type: 'create-product'; product: ProductInput }
-  | { type: 'delete-product'; id: string };
+  | { type: 'delete-product'; id: string }
+  | { type: 'import-csv'; csv: string };
 
 type MainToUiMessage =
   | { type: 'plugin-ready' }
   | { type: 'catalog-updated'; products: Product[] }
-  | { type: 'catalog-error'; message: string };
+  | { type: 'catalog-error'; message: string }
+  | { type: 'import-result'; imported: number; skipped: SkippedCsvRow[]; error?: string };
 
 const UI_WIDTH = 360;
 const UI_HEIGHT = 640;
@@ -85,6 +101,10 @@ function isUiMessage(value: unknown): value is UiToMainMessage {
     return typeof value.id === 'string';
   }
 
+  if (value.type === 'import-csv') {
+    return typeof value.csv === 'string';
+  }
+
   return false;
 }
 
@@ -122,6 +142,238 @@ function postToUi(message: MainToUiMessage): void {
 
 function createProductId(): string {
   return `product-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function createImportedProductId(index: number): string {
+  const time = Date.now().toString(36);
+  const random = Math.random().toString(36).slice(2, 8);
+  return `product-${time}-${index.toString(36)}-${random}`;
+}
+
+function normalizeCsvText(text: string): string {
+  return text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+function isBlankRecord(fields: string[]): boolean {
+  return fields.every((field) => field.trim() === '');
+}
+
+function headerHasName(fields: string[]): boolean {
+  return fields.some((field) => field.trim().toLowerCase() === 'name');
+}
+
+function fieldAt(fields: string[], index: number): string {
+  if (index < 0 || index >= fields.length) {
+    return '';
+  }
+
+  return fields[index];
+}
+
+function parseRecords(text: string, delimiter: CsvDelimiter): CsvParseResult {
+  const records: CsvRecord[] = [];
+  let fields: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  let line = 1;
+  let startLine = 1;
+  let index = 0;
+
+  const finishRecord = () => {
+    fields.push(field);
+    records.push({ startLine, fields });
+    fields = [];
+    field = '';
+    startLine = line;
+  };
+
+  while (index < text.length) {
+    const char = text[index];
+
+    if (inQuotes) {
+      if (char === '"') {
+        if (text[index + 1] === '"') {
+          field += '"';
+          index += 2;
+          continue;
+        }
+
+        inQuotes = false;
+        index += 1;
+        continue;
+      }
+
+      if (char === '\n') {
+        field += '\n';
+        line += 1;
+        index += 1;
+        continue;
+      }
+
+      field += char;
+      index += 1;
+      continue;
+    }
+
+    if (char === '"') {
+      if (field.trim() === '') {
+        field = '';
+        inQuotes = true;
+        index += 1;
+        continue;
+      }
+
+      field += char;
+      index += 1;
+      continue;
+    }
+
+    if (char === delimiter) {
+      fields.push(field);
+      field = '';
+      index += 1;
+      continue;
+    }
+
+    if (char === '\n') {
+      line += 1;
+      index += 1;
+      finishRecord();
+      continue;
+    }
+
+    field += char;
+    index += 1;
+  }
+
+  if (inQuotes) {
+    return { error: 'A quoted value was left open.' };
+  }
+
+  if (field.length > 0 || fields.length > 0) {
+    finishRecord();
+  }
+
+  return { records };
+}
+
+function parseCsvDocument(text: string): CsvParseResult {
+  const source = normalizeCsvText(text);
+  if (source.trim() === '') {
+    return { error: 'The file is empty.' };
+  }
+
+  const commaParsed = parseRecords(source, ',');
+  if ('error' in commaParsed) {
+    return commaParsed;
+  }
+
+  const commaHeader = commaParsed.records.find((record) => !isBlankRecord(record.fields));
+  if (commaHeader && headerHasName(commaHeader.fields)) {
+    return commaParsed;
+  }
+
+  const semicolonParsed = parseRecords(source, ';');
+  if ('error' in semicolonParsed) {
+    return semicolonParsed;
+  }
+
+  const semicolonHeader = semicolonParsed.records.find((record) => !isBlankRecord(record.fields));
+  if (semicolonHeader && headerHasName(semicolonHeader.fields)) {
+    return semicolonParsed;
+  }
+
+  return { error: 'The file needs a header row with a name column.' };
+}
+
+function columnIndex(fields: string[], column: string): number {
+  return fields.findIndex((field) => field.trim().toLowerCase() === column);
+}
+
+function postImportResult(imported: number, skipped: SkippedCsvRow[], error?: string): void {
+  postToUi({ type: 'import-result', imported, skipped, error });
+}
+
+function importCsv(csv: string): void {
+  const parsed = parseCsvDocument(csv);
+  if ('error' in parsed) {
+    postImportResult(0, [], parsed.error);
+    return;
+  }
+
+  const headerIndex = parsed.records.findIndex((record) => !isBlankRecord(record.fields));
+  if (headerIndex === -1) {
+    postImportResult(0, [], 'The file is empty.');
+    return;
+  }
+
+  const header = parsed.records[headerIndex];
+  const nameIndex = columnIndex(header.fields, 'name');
+  if (nameIndex === -1) {
+    postImportResult(0, [], 'The file needs a header row with a name column.');
+    return;
+  }
+
+  const priceIndex = columnIndex(header.fields, 'price');
+  const categoryIndex = columnIndex(header.fields, 'category');
+  const descriptionIndex = columnIndex(header.fields, 'description');
+  const columnCount = header.fields.length;
+  const skipped: SkippedCsvRow[] = [];
+  const inputs: ProductInput[] = [];
+
+  for (const record of parsed.records.slice(headerIndex + 1)) {
+    if (isBlankRecord(record.fields)) {
+      continue;
+    }
+
+    const hasExtraValue = record.fields.slice(columnCount).some((field) => field.trim() !== '');
+    if (hasExtraValue) {
+      skipped.push({
+        row: record.startLine,
+        reason: 'The number of columns does not match the header.',
+      });
+      continue;
+    }
+
+    const name = fieldAt(record.fields, nameIndex).trim();
+    if (!name) {
+      skipped.push({ row: record.startLine, reason: 'Name is required.' });
+      continue;
+    }
+
+    inputs.push({
+      name,
+      price: fieldAt(record.fields, priceIndex).trim(),
+      category: fieldAt(record.fields, categoryIndex).trim(),
+      description: fieldAt(record.fields, descriptionIndex).trim(),
+    });
+  }
+
+  if (inputs.length === 0) {
+    const error = skipped.length === 0 ? 'The file has no products to import.' : undefined;
+    postImportResult(0, skipped, error);
+    return;
+  }
+
+  const existingProducts = readCatalog();
+  const importedProducts = inputs.map((input, index) => ({
+    id: createImportedProductId(index),
+    name: input.name,
+    price: input.price,
+    category: input.category,
+    description: input.description,
+  }));
+  const nextProducts = [...importedProducts, ...existingProducts];
+
+  try {
+    writeCatalog(nextProducts);
+  } catch {
+    postImportResult(0, [], 'Could not save the catalog.');
+    return;
+  }
+
+  postImportResult(importedProducts.length, skipped);
+  postToUi({ type: 'catalog-updated', products: nextProducts });
 }
 
 function createProduct(input: ProductInput): void {
@@ -187,6 +439,11 @@ figma.ui.onmessage = (message: unknown) => {
 
   if (message.type === 'create-product') {
     createProduct(message.product);
+    return;
+  }
+
+  if (message.type === 'import-csv') {
+    importCsv(message.csv);
     return;
   }
 
