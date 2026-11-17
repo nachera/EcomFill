@@ -82,7 +82,7 @@ type UiToMainMessage =
   | { type: 'set-product-image'; id: string; bytes: Uint8Array }
   | { type: 'remove-product-image'; id: string }
   | { type: 'set-layer-mapping'; field: TemplateField; nodeId: string | null }
-  | { type: 'generate-cards'; templateId: string };
+  | { type: 'generate-cards'; templateId: string; productIds: string[] };
 
 type MainToUiMessage =
   | { type: 'plugin-ready' }
@@ -107,6 +107,7 @@ const TEXT_TEMPLATE_FIELDS = ['name', 'price', 'category', 'description'] as con
 const GENERATED_CARD_ROLE = 'generated-card';
 const GENERATED_TEMPLATE_KEY = 'templateId';
 const CARD_GAP = 24;
+const GRID_COLUMNS = 3;
 const CARD_OFFSET = 80;
 
 figma.showUI(__html__, {
@@ -180,10 +181,14 @@ function isUiMessage(value: unknown): value is UiToMainMessage {
   }
 
   if (value.type === 'generate-cards') {
-    return typeof value.templateId === 'string';
+    return typeof value.templateId === 'string' && isStringList(value.productIds);
   }
 
   return false;
+}
+
+function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
 function isTemplateField(value: unknown): value is TemplateField {
@@ -1366,7 +1371,7 @@ function acceptedTemplate(
   return { template: resolved.template };
 }
 
-async function prepareCards(templateId: string): Promise<PreparedCards | { error: string }> {
+async function prepareCards(templateId: string, productIds: string[]): Promise<PreparedCards | { error: string }> {
   const selectionId = readSelectionId();
   if (!selectionId) {
     return { error: 'Select a frame or a component to generate cards.' };
@@ -1379,6 +1384,9 @@ async function prepareCards(templateId: string): Promise<PreparedCards | { error
   }
   if (readCatalog().length === 0) {
     return { error: 'Add a product before generating cards.' };
+  }
+  if (productIds.length === 0) {
+    return { error: 'Select a product before generating cards.' };
   }
 
   const located = textTargets(accepted.template);
@@ -1402,9 +1410,14 @@ async function prepareCards(templateId: string): Promise<PreparedCards | { error
     return confirmed;
   }
 
-  const products = readCatalog();
-  if (products.length === 0) {
+  const catalog = readCatalog();
+  if (catalog.length === 0) {
     return { error: 'Add a product before generating cards.' };
+  }
+  const requestedIds = new Set(productIds);
+  const products = catalog.filter((product) => requestedIds.has(product.id));
+  if (products.length === 0) {
+    return { error: 'Select a product before generating cards.' };
   }
 
   const picture = imageTarget(confirmed.template);
@@ -1516,26 +1529,27 @@ function applyProductText(card: CardCopy, product: Product, targets: TextTarget[
   }
 }
 
-function verifyHorizontalRow(container: FrameNode, count: number): void {
+function verifyCardGrid(container: FrameNode, count: number): void {
   if (container.children.length !== count || count === 0) {
     throw new Error('Could not generate the cards.');
   }
   const first = container.children[0];
+  const cardWidth = first.width;
+  const cardHeight = first.height;
   for (let index = 0; index < container.children.length; index += 1) {
     const card = container.children[index];
     if (card.parent !== container || !card.visible) {
       throw new Error('Could not generate the cards.');
     }
-    if (Math.abs(card.y - first.y) > 0.5) {
-      throw new Error('The cards could not be spaced 24 px apart.');
+    if (Math.abs(card.width - cardWidth) > 0.5 || Math.abs(card.height - cardHeight) > 0.5) {
+      throw new Error('The cards could not be arranged in a grid.');
     }
-    if (index === 0) {
-      continue;
-    }
-    const previous = container.children[index - 1];
-    const expected = previous.x + previous.width + CARD_GAP;
-    if (Math.abs(card.x - expected) > 0.5) {
-      throw new Error('The cards could not be spaced 24 px apart.');
+    const column = index % GRID_COLUMNS;
+    const row = Math.floor(index / GRID_COLUMNS);
+    const expectedX = first.x + column * (cardWidth + CARD_GAP);
+    const expectedY = first.y + row * (cardHeight + CARD_GAP);
+    if (Math.abs(card.x - expectedX) > 0.5 || Math.abs(card.y - expectedY) > 0.5) {
+      throw new Error('The cards could not be arranged in a grid.');
     }
   }
 }
@@ -1612,12 +1626,13 @@ async function createCards(prepared: PreparedCards): Promise<{ created: number; 
   container.fills = [];
   container.clipsContent = false;
   container.layoutMode = 'HORIZONTAL';
-  container.layoutWrap = 'NO_WRAP';
-  container.primaryAxisSizingMode = 'AUTO';
+  container.layoutWrap = 'WRAP';
+  container.primaryAxisSizingMode = 'FIXED';
   container.counterAxisSizingMode = 'AUTO';
   container.primaryAxisAlignItems = 'MIN';
   container.counterAxisAlignItems = 'MIN';
   container.itemSpacing = CARD_GAP;
+  container.counterAxisSpacing = CARD_GAP;
   container.paddingLeft = 0;
   container.paddingRight = 0;
   container.paddingTop = 0;
@@ -1638,11 +1653,20 @@ async function createCards(prepared: PreparedCards): Promise<{ created: number; 
       }
       card.name = product.name;
     }
+    const firstCard = container.children[0];
+    if (!firstCard) {
+      throw new Error('Could not generate the cards.');
+    }
+    const columns = Math.min(GRID_COLUMNS, container.children.length);
+    const width = columns * firstCard.width + (columns - 1) * CARD_GAP;
+    container.resize(width, container.height);
+    container.primaryAxisSizingMode = 'FIXED';
+    container.counterAxisSizingMode = 'AUTO';
     for (const card of container.children) {
       card.visible = true;
     }
     container.visible = true;
-    verifyHorizontalRow(container, prepared.products.length);
+    verifyCardGrid(container, prepared.products.length);
     prepared.products.forEach((product, index) => {
       const card = container.children[index];
       try {
@@ -1668,13 +1692,13 @@ async function createCards(prepared: PreparedCards): Promise<{ created: number; 
   }
 }
 
-async function generateCards(templateId: string): Promise<void> {
+async function generateCards(templateId: string, productIds: string[]): Promise<void> {
   if (generationInFlight) {
     return;
   }
   generationInFlight = true;
   try {
-    const prepared = await prepareCards(templateId);
+    const prepared = await prepareCards(templateId, productIds);
     if ('error' in prepared) {
       postToUi({ type: 'generate-result', created: 0, error: prepared.error });
       return;
@@ -1737,7 +1761,7 @@ figma.ui.onmessage = (message: unknown) => {
   }
 
   if (message.type === 'generate-cards') {
-    void generateCards(message.templateId);
+    void generateCards(message.templateId, message.productIds);
     return;
   }
 

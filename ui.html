@@ -481,6 +481,15 @@
       gap: 8px;
     }
 
+    .generate-selection {
+      display: flex;
+      gap: 8px;
+    }
+
+    .generate-selection button {
+      flex: 1;
+    }
+
     .generate-products {
       flex: 1;
       min-height: 0;
@@ -491,6 +500,19 @@
       display: flex;
       flex-direction: column;
       gap: 8px;
+    }
+
+    .generate-product {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      cursor: pointer;
+    }
+
+    .generate-product input {
+      margin: 2px 0 0;
+      flex-shrink: 0;
+      accent-color: var(--accent);
     }
 
     .generate-actions {
@@ -587,6 +609,10 @@
       <p id="generate-kind" class="template-kind"></p>
       <p id="generate-summary" class="template-summary"></p>
       <p id="generate-warning" class="template-notice" hidden></p>
+      <div class="generate-selection">
+        <button id="select-all-products" type="button">Select all</button>
+        <button id="deselect-all-products" type="button">Deselect all</button>
+      </div>
       <ul id="generate-products" class="generate-products"></ul>
       <div class="generate-actions">
         <button id="generate-cards" class="button-primary" type="button">Generate cards</button>
@@ -623,6 +649,8 @@
     const generateKind = document.getElementById('generate-kind');
     const generateSummary = document.getElementById('generate-summary');
     const generateWarning = document.getElementById('generate-warning');
+    const selectAllButton = document.getElementById('select-all-products');
+    const deselectAllButton = document.getElementById('deselect-all-products');
     const generateProducts = document.getElementById('generate-products');
     const generateButton = document.getElementById('generate-cards');
     const generateResult = document.getElementById('generate-result');
@@ -1170,6 +1198,41 @@
     let latestTemplateState = null;
     let generateInFlight = false;
     let generateTemplateId = '';
+    let selectionInitialized = false;
+    const selectedProductIds = new Set();
+    const knownProductIds = new Set();
+
+    function syncProductSelection(products) {
+      const ids = products
+        .map((product) => product && product.id)
+        .filter((id) => typeof id === 'string');
+      if (!selectionInitialized) {
+        ids.forEach((id) => {
+          selectedProductIds.add(id);
+          knownProductIds.add(id);
+        });
+        selectionInitialized = true;
+        return;
+      }
+      const nextSelected = new Set();
+      ids.forEach((id) => {
+        if (selectedProductIds.has(id) || !knownProductIds.has(id)) {
+          nextSelected.add(id);
+        }
+      });
+      selectedProductIds.clear();
+      nextSelected.forEach((id) => {
+        selectedProductIds.add(id);
+      });
+      knownProductIds.clear();
+      ids.forEach((id) => {
+        knownProductIds.add(id);
+      });
+    }
+
+    function selectedProductCount() {
+      return currentProducts.filter((product) => selectedProductIds.has(product.id)).length;
+    }
 
     function textMappingSummary(state) {
       const mapping = state && state.mapping ? state.mapping : {};
@@ -1232,26 +1295,29 @@
       if (generateSummary) {
         generateSummary.textContent = `${summary.okCount} of 4 text fields mapped.`;
       }
-      if (generateWarning) {
-        let warning = '';
-        if (summary.missing.length === 1) {
-          warning = `The ${summary.missing[0]} layer is missing.`;
-        } else if (summary.missing.length > 1) {
-          warning = `These layers are missing: ${summary.missing.join(', ')}.`;
-        } else if (summary.okCount === 0) {
-          warning = 'Map at least one text field.';
-        } else if (currentProducts.length === 0) {
-          warning = 'Add a product before generating cards.';
-        }
-        generateWarning.hidden = !warning;
-        generateWarning.textContent = warning;
-      }
+      updateGenerateControls(summary);
 
       if (generateProducts) {
+        const scroll = generateProducts.scrollTop;
         generateProducts.replaceChildren();
         currentProducts.forEach((product) => {
           const item = document.createElement('li');
           item.className = 'product';
+          const choice = document.createElement('label');
+          choice.className = 'generate-product';
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.checked = selectedProductIds.has(product.id);
+          checkbox.addEventListener('change', () => {
+            if (checkbox.checked) {
+              selectedProductIds.add(product.id);
+            } else {
+              selectedProductIds.delete(product.id);
+            }
+            updateGenerateControls(textMappingSummary(latestTemplateState));
+          });
+          const copy = document.createElement('div');
+          copy.className = 'product-copy';
           const top = document.createElement('div');
           top.className = 'product-top';
           const name = document.createElement('h3');
@@ -1264,13 +1330,36 @@
             price.textContent = product.price;
             top.appendChild(price);
           }
-          item.appendChild(top);
+          copy.appendChild(top);
+          choice.appendChild(checkbox);
+          choice.appendChild(copy);
+          item.appendChild(choice);
           generateProducts.appendChild(item);
         });
+        generateProducts.scrollTop = scroll;
+      }
+    }
+
+    function updateGenerateControls(summary) {
+      const count = selectedProductCount();
+      if (generateWarning) {
+        let warning = '';
+        if (summary.missing.length === 1) {
+          warning = `The ${summary.missing[0]} layer is missing.`;
+        } else if (summary.missing.length > 1) {
+          warning = `These layers are missing: ${summary.missing.join(', ')}.`;
+        } else if (summary.okCount === 0) {
+          warning = 'Map at least one text field.';
+        } else if (currentProducts.length === 0) {
+          warning = 'Add a product before generating cards.';
+        } else if (count === 0) {
+          warning = 'Select a product before generating cards.';
+        }
+        generateWarning.hidden = !warning;
+        generateWarning.textContent = warning;
       }
 
       if (generateButton) {
-        const count = currentProducts.length;
         const label = count === 1 ? 'Generate 1 card' : `Generate ${count} cards`;
         generateButton.textContent = generateInFlight ? 'Generating…' : label;
         generateButton.disabled = generateInFlight || summary.missing.length > 0 || summary.okCount === 0 || count === 0;
@@ -1282,10 +1371,38 @@
         if (generateInFlight || !latestTemplateState || !latestTemplateState.template) {
           return;
         }
+        const productIds = currentProducts
+          .filter((product) => selectedProductIds.has(product.id))
+          .map((product) => product.id);
+        if (productIds.length === 0) {
+          return;
+        }
         generateInFlight = true;
         setGenerateResult('', false);
         renderGenerate();
-        postToMain({ type: 'generate-cards', templateId: latestTemplateState.template.id });
+        postToMain({
+          type: 'generate-cards',
+          templateId: latestTemplateState.template.id,
+          productIds,
+        });
+      });
+    }
+
+    if (selectAllButton) {
+      selectAllButton.addEventListener('click', () => {
+        currentProducts.forEach((product) => {
+          if (typeof product.id === 'string') {
+            selectedProductIds.add(product.id);
+          }
+        });
+        renderGenerate();
+      });
+    }
+
+    if (deselectAllButton) {
+      deselectAllButton.addEventListener('click', () => {
+        selectedProductIds.clear();
+        renderGenerate();
       });
     }
 
@@ -1308,6 +1425,7 @@
 
       if (pluginMessage.type === 'catalog-updated') {
         const products = Array.isArray(pluginMessage.products) ? pluginMessage.products : [];
+        syncProductSelection(products);
         renderProducts(products);
         renderGenerate();
         if (pendingCreate) {
