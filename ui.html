@@ -86,6 +86,30 @@
       color: var(--accent);
     }
 
+    .panel[hidden],
+    .template-view[hidden],
+    .generate-view[hidden],
+    .generate-ready[hidden] {
+      display: none !important;
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    button:disabled:hover {
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .button-primary:disabled,
+    .button-primary:disabled:hover {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: #ffffff;
+    }
+
     .panel {
       flex: 1;
       min-height: 0;
@@ -334,6 +358,159 @@
       background: transparent;
       color: var(--accent);
     }
+
+    .view-switch {
+      display: flex;
+      gap: 16px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .view-tab {
+      border: 0;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 8px 0;
+    }
+
+    .view-tab:hover,
+    .view-tab.is-active {
+      border-color: transparent;
+      border-bottom-color: var(--accent);
+      background: transparent;
+      color: var(--accent);
+    }
+
+    .views {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .template-view {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: 12px 16px 16px;
+    }
+
+    .template-message,
+    .template-summary,
+    .template-kind {
+      margin: 0 0 8px;
+      color: var(--muted);
+    }
+
+    .template-name {
+      margin: 0 0 2px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .template-notice,
+    .template-missing {
+      margin: 0 0 8px;
+      color: var(--error);
+    }
+
+    .template-missing {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .template-layers {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .template-layer {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+
+    .template-layer-path {
+      font-weight: 600;
+      overflow-wrap: break-word;
+    }
+
+    .template-layer-kind {
+      color: var(--muted);
+      font-size: 10px;
+    }
+
+    .template-layer select {
+      width: 100%;
+      margin-top: 6px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+    }
+
+    .template-layer select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .generate-view {
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      padding: 12px 16px 16px;
+    }
+
+    .generate-ready {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .generate-products {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .generate-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .generate-actions .button-primary {
+      width: 100%;
+    }
+
+    .generate-result {
+      margin: 0;
+      color: var(--muted);
+    }
+
+    .generate-result.is-error {
+      color: var(--error);
+    }
   </style>
 </head>
 <body>
@@ -347,7 +524,13 @@
     </div>
     <button id="close-plugin" type="button">Close</button>
   </header>
-  <main class="panel">
+  <nav class="view-switch" aria-label="Plugin sections">
+    <button id="show-products" class="view-tab is-active" type="button">Products</button>
+    <button id="show-template" class="view-tab" type="button">Template</button>
+    <button id="show-generate" class="view-tab" type="button">Generate</button>
+  </nav>
+  <div class="views">
+  <main id="products-view" class="panel">
     <form id="product-form" class="product-form">
       <label>
         Name <span class="required" aria-hidden="true">*</span>
@@ -386,6 +569,32 @@
       <input id="product-image-file" type="file" accept="image/png,image/jpeg,image/gif" hidden>
     </section>
   </main>
+  <section id="template-view" class="template-view" hidden>
+    <p id="template-message" class="template-message"></p>
+    <div id="template-ready" hidden>
+      <h2 id="template-name" class="template-name"></h2>
+      <p id="template-kind" class="template-kind"></p>
+      <p id="template-summary" class="template-summary"></p>
+      <p id="template-notice" class="template-notice" hidden></p>
+      <div id="template-missing"></div>
+      <ul id="template-layers" class="template-layers"></ul>
+    </div>
+  </section>
+  <section id="generate-view" class="generate-view" hidden>
+    <p id="generate-message" class="template-message"></p>
+    <div id="generate-ready" class="generate-ready" hidden>
+      <h2 id="generate-name" class="template-name"></h2>
+      <p id="generate-kind" class="template-kind"></p>
+      <p id="generate-summary" class="template-summary"></p>
+      <p id="generate-warning" class="template-notice" hidden></p>
+      <ul id="generate-products" class="generate-products"></ul>
+      <div class="generate-actions">
+        <button id="generate-cards" class="button-primary" type="button">Generate cards</button>
+        <p id="generate-result" class="generate-result" hidden></p>
+      </div>
+    </div>
+  </section>
+  </div>
   <script>
     const closeButton = document.getElementById('close-plugin');
     const productForm = document.getElementById('product-form');
@@ -402,6 +611,29 @@
     const importSummaryText = document.getElementById('import-summary-text');
     const importSkipped = document.getElementById('import-skipped');
     const imageInput = document.getElementById('product-image-file');
+    const productsView = document.getElementById('products-view');
+    const templateView = document.getElementById('template-view');
+    const showProductsButton = document.getElementById('show-products');
+    const showTemplateButton = document.getElementById('show-template');
+    const showGenerateButton = document.getElementById('show-generate');
+    const generateView = document.getElementById('generate-view');
+    const generateMessage = document.getElementById('generate-message');
+    const generateReady = document.getElementById('generate-ready');
+    const generateName = document.getElementById('generate-name');
+    const generateKind = document.getElementById('generate-kind');
+    const generateSummary = document.getElementById('generate-summary');
+    const generateWarning = document.getElementById('generate-warning');
+    const generateProducts = document.getElementById('generate-products');
+    const generateButton = document.getElementById('generate-cards');
+    const generateResult = document.getElementById('generate-result');
+    const templateMessage = document.getElementById('template-message');
+    const templateReady = document.getElementById('template-ready');
+    const templateName = document.getElementById('template-name');
+    const templateKind = document.getElementById('template-kind');
+    const templateSummary = document.getElementById('template-summary');
+    const templateNotice = document.getElementById('template-notice');
+    const templateMissing = document.getElementById('template-missing');
+    const templateLayers = document.getElementById('template-layers');
 
     const imageUrls = new Map();
     const imageErrors = new Map();
@@ -777,6 +1009,292 @@
       });
     }
 
+    const TEMPLATE_FIELD_LABELS = {
+      name: 'Name',
+      price: 'Price',
+      category: 'Category',
+      description: 'Description',
+      image: 'Image',
+    };
+    const TEXT_FIELDS = ['name', 'price', 'category', 'description'];
+    let templateRequestId = 0;
+
+    function showPluginView(view) {
+      if (productsView) {
+        productsView.hidden = view !== 'products';
+      }
+      if (templateView) {
+        templateView.hidden = view !== 'template';
+      }
+      if (generateView) {
+        generateView.hidden = view !== 'generate';
+      }
+      if (showProductsButton) {
+        showProductsButton.classList.toggle('is-active', view === 'products');
+      }
+      if (showTemplateButton) {
+        showTemplateButton.classList.toggle('is-active', view === 'template');
+      }
+      if (showGenerateButton) {
+        showGenerateButton.classList.toggle('is-active', view === 'generate');
+      }
+    }
+
+    function mappingForLayer(mapping, layerId) {
+      const fields = Object.keys(TEMPLATE_FIELD_LABELS);
+      for (let index = 0; index < fields.length; index += 1) {
+        const field = fields[index];
+        const ref = mapping && mapping[field];
+        if (ref && ref.status === 'ok' && ref.nodeId === layerId) {
+          return field;
+        }
+      }
+      return '';
+    }
+
+    function renderTemplateState(state) {
+      if (!state || typeof state.requestId !== 'number' || state.requestId < templateRequestId) {
+        return;
+      }
+      templateRequestId = state.requestId;
+      if (!templateMessage || !templateReady || !templateLayers || !templateMissing) {
+        return;
+      }
+
+      const ready = state.status === 'ready' && state.template;
+      templateMessage.hidden = ready;
+      templateMessage.textContent = ready ? '' : (state.message || 'Select a component or a frame.');
+      templateReady.hidden = !ready;
+      templateLayers.replaceChildren();
+      templateMissing.replaceChildren();
+      if (!ready) {
+        return;
+      }
+
+      if (templateName) {
+        templateName.textContent = state.template.name || 'Untitled';
+      }
+      if (templateKind) {
+        templateKind.textContent = state.template.kind === 'component' ? 'Component' : 'Frame';
+      }
+
+      const mapping = state.mapping || {};
+      const fields = Object.keys(TEMPLATE_FIELD_LABELS);
+      let mappedCount = 0;
+      fields.forEach((field) => {
+        const ref = mapping[field];
+        if (ref && ref.status === 'ok') {
+          mappedCount += 1;
+        }
+        if (!ref || ref.status !== 'missing') {
+          return;
+        }
+        const row = document.createElement('div');
+        row.className = 'template-missing';
+        const label = document.createElement('span');
+        label.textContent = `${TEMPLATE_FIELD_LABELS[field]}: ${ref.layerName || 'Unnamed layer'} is missing.`;
+        const clearButton = document.createElement('button');
+        clearButton.type = 'button';
+        clearButton.className = 'product-delete';
+        clearButton.textContent = 'Clear';
+        clearButton.addEventListener('click', () => {
+          postToMain({ type: 'set-layer-mapping', field, nodeId: null });
+        });
+        row.appendChild(label);
+        row.appendChild(clearButton);
+        templateMissing.appendChild(row);
+      });
+
+      if (templateSummary) {
+        templateSummary.textContent = `${mappedCount} of 5 fields mapped.`;
+      }
+      if (templateNotice) {
+        templateNotice.hidden = !state.notice;
+        templateNotice.textContent = state.notice || '';
+      }
+
+      const layers = Array.isArray(state.layers) ? state.layers : [];
+      layers.forEach((layer) => {
+        const item = document.createElement('li');
+        item.className = 'template-layer';
+        const path = document.createElement('div');
+        path.className = 'template-layer-path';
+        path.textContent = layer.path || layer.name || 'Unnamed layer';
+        const kind = document.createElement('div');
+        kind.className = 'template-layer-kind';
+        const kindLabel = layer.kind === 'image' ? 'Image' : 'Text';
+        kind.textContent = layer.hidden ? `${kindLabel} · Hidden` : kindLabel;
+        const select = document.createElement('select');
+        select.dataset.field = mappingForLayer(mapping, layer.id);
+        const emptyOption = document.createElement('option');
+        emptyOption.value = '';
+        emptyOption.textContent = 'Not mapped';
+        select.appendChild(emptyOption);
+        const options = layer.kind === 'image' ? ['image'] : TEXT_FIELDS;
+        options.forEach((field) => {
+          const option = document.createElement('option');
+          option.value = field;
+          option.textContent = TEMPLATE_FIELD_LABELS[field];
+          select.appendChild(option);
+        });
+        select.value = select.dataset.field;
+        select.addEventListener('change', () => {
+          const nextField = select.value;
+          if (!nextField) {
+            if (select.dataset.field) {
+              postToMain({ type: 'set-layer-mapping', field: select.dataset.field, nodeId: null });
+            }
+            return;
+          }
+          postToMain({ type: 'set-layer-mapping', field: nextField, nodeId: layer.id });
+        });
+        item.appendChild(path);
+        item.appendChild(kind);
+        item.appendChild(select);
+        templateLayers.appendChild(item);
+      });
+    }
+
+    if (showProductsButton) {
+      showProductsButton.addEventListener('click', () => {
+        showPluginView('products');
+      });
+    }
+
+    if (showTemplateButton) {
+      showTemplateButton.addEventListener('click', () => {
+        showPluginView('template');
+      });
+    }
+
+    let latestTemplateState = null;
+    let generateInFlight = false;
+    let generateTemplateId = '';
+
+    function textMappingSummary(state) {
+      const mapping = state && state.mapping ? state.mapping : {};
+      const missing = [];
+      let okCount = 0;
+      TEXT_FIELDS.forEach((field) => {
+        const ref = mapping[field];
+        if (!ref) {
+          return;
+        }
+        if (ref.status === 'ok') {
+          okCount += 1;
+          return;
+        }
+        missing.push(TEMPLATE_FIELD_LABELS[field]);
+      });
+      return { okCount, missing };
+    }
+
+    function setGenerateResult(message, isError) {
+      if (!generateResult) {
+        return;
+      }
+      generateResult.hidden = !message;
+      generateResult.textContent = message || '';
+      generateResult.classList.toggle('is-error', Boolean(isError));
+    }
+
+    function renderGenerate() {
+      if (!generateMessage || !generateReady) {
+        return;
+      }
+
+      const state = latestTemplateState;
+      const source = state && state.status === 'ready' && state.template && (state.template.kind === 'frame' || state.template.kind === 'component')
+        ? state.template
+        : null;
+
+      if (!source) {
+        generateMessage.hidden = false;
+        if (!state || state.status === 'empty' || (state.status === 'ready' && state.template)) {
+          generateMessage.textContent = 'Select a frame or a component to generate cards.';
+        } else {
+          generateMessage.textContent = state.message || 'Select a frame or a component to generate cards.';
+        }
+        generateReady.hidden = true;
+        return;
+      }
+
+      generateMessage.hidden = true;
+      generateReady.hidden = false;
+      if (generateName) {
+        generateName.textContent = source.name || 'Untitled';
+      }
+      if (generateKind) {
+        generateKind.textContent = source.kind === 'component' ? 'Component' : 'Frame';
+      }
+
+      const summary = textMappingSummary(state);
+      if (generateSummary) {
+        generateSummary.textContent = `${summary.okCount} of 4 text fields mapped.`;
+      }
+      if (generateWarning) {
+        let warning = '';
+        if (summary.missing.length === 1) {
+          warning = `The ${summary.missing[0]} layer is missing.`;
+        } else if (summary.missing.length > 1) {
+          warning = `These layers are missing: ${summary.missing.join(', ')}.`;
+        } else if (summary.okCount === 0) {
+          warning = 'Map at least one text field.';
+        } else if (currentProducts.length === 0) {
+          warning = 'Add a product before generating cards.';
+        }
+        generateWarning.hidden = !warning;
+        generateWarning.textContent = warning;
+      }
+
+      if (generateProducts) {
+        generateProducts.replaceChildren();
+        currentProducts.forEach((product) => {
+          const item = document.createElement('li');
+          item.className = 'product';
+          const top = document.createElement('div');
+          top.className = 'product-top';
+          const name = document.createElement('h3');
+          name.className = 'product-name';
+          name.textContent = product.name;
+          top.appendChild(name);
+          if (product.price) {
+            const price = document.createElement('p');
+            price.className = 'product-price';
+            price.textContent = product.price;
+            top.appendChild(price);
+          }
+          item.appendChild(top);
+          generateProducts.appendChild(item);
+        });
+      }
+
+      if (generateButton) {
+        const count = currentProducts.length;
+        const label = count === 1 ? 'Generate 1 card' : `Generate ${count} cards`;
+        generateButton.textContent = generateInFlight ? 'Generating…' : label;
+        generateButton.disabled = generateInFlight || summary.missing.length > 0 || summary.okCount === 0 || count === 0;
+      }
+    }
+
+    if (generateButton) {
+      generateButton.addEventListener('click', () => {
+        if (generateInFlight || !latestTemplateState || !latestTemplateState.template) {
+          return;
+        }
+        generateInFlight = true;
+        setGenerateResult('', false);
+        renderGenerate();
+        postToMain({ type: 'generate-cards', templateId: latestTemplateState.template.id });
+      });
+    }
+
+    if (showGenerateButton) {
+      showGenerateButton.addEventListener('click', () => {
+        showPluginView('generate');
+      });
+    }
+
     window.addEventListener('message', (event) => {
       const pluginMessage = event.data && event.data.pluginMessage;
       if (!pluginMessage) {
@@ -791,6 +1309,7 @@
       if (pluginMessage.type === 'catalog-updated') {
         const products = Array.isArray(pluginMessage.products) ? pluginMessage.products : [];
         renderProducts(products);
+        renderGenerate();
         if (pendingCreate) {
           clearForm();
           pendingCreate = false;
@@ -820,12 +1339,41 @@
         return;
       }
 
+      if (pluginMessage.type === 'template-state') {
+        const previousId = generateTemplateId;
+        latestTemplateState = pluginMessage.state;
+        const nextTemplate = pluginMessage.state && pluginMessage.state.template;
+        const nextId = nextTemplate && pluginMessage.state.status === 'ready' && (nextTemplate.kind === 'frame' || nextTemplate.kind === 'component')
+          ? nextTemplate.id
+          : '';
+        if (!generateInFlight && nextId !== previousId) {
+          setGenerateResult('', false);
+        }
+        generateTemplateId = nextId;
+        renderTemplateState(pluginMessage.state);
+        renderGenerate();
+        return;
+      }
+
+      if (pluginMessage.type === 'generate-result') {
+        generateInFlight = false;
+        const created = Number(pluginMessage.created) || 0;
+        if (pluginMessage.error) {
+          setGenerateResult(pluginMessage.error, true);
+        } else {
+          setGenerateResult(created === 1 ? 'Created 1 card.' : `Created ${created} cards.`, false);
+        }
+        renderGenerate();
+        return;
+      }
+
       if (pluginMessage.type === 'catalog-error') {
         pendingCreate = false;
         setNameError(pluginMessage.message || 'Could not save the catalog.');
       }
     });
 
+    renderGenerate();
     postToMain({ type: 'ui-ready' });
   </script>
 </body>
