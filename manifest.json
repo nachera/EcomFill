@@ -11,8 +11,10 @@
   ],
   "ui": "ui.html",
   "networkAccess": {
-    "allowedDomains": [
-      "none"
+    "allowedDomains": ["*"],
+    "reasoning": "EcomFill downloads product images from the HTTPS URLs included in an imported CSV or Excel file.",
+    "devAllowedDomains": [
+      "https://httpbin.org"
     ]
   }
 }

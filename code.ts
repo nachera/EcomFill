@@ -73,16 +73,38 @@ type CsvRecord = {
 
 type CsvParseResult = { records: CsvRecord[] } | { error: string };
 
+type NormalizedImportRecord = {
+  row: number;
+  name: string;
+  price: string;
+  category: string;
+  description: string;
+  imageUrl: string | null;
+};
+
+type ImportedProductLink = {
+  id: string;
+  row: number;
+  imageUrl: string | null;
+};
+
+type CatalogImportEntry =
+  | { kind: 'skip'; row: number; reason: string }
+  | { kind: 'product'; record: NormalizedImportRecord };
+
 type UiToMainMessage =
   | { type: 'ui-ready' }
   | { type: 'close-plugin' }
   | { type: 'create-product'; product: ProductInput }
   | { type: 'delete-product'; id: string }
   | { type: 'import-csv'; csv: string }
+  | { type: 'import-excel'; error: string }
+  | { type: 'import-excel'; entries: CatalogImportEntry[] }
   | { type: 'set-product-image'; id: string; bytes: Uint8Array }
   | { type: 'remove-product-image'; id: string }
   | { type: 'set-layer-mapping'; field: TemplateField; nodeId: string | null }
-  | { type: 'generate-cards'; templateId: string; productIds: string[] };
+  | { type: 'generate-cards'; templateId: string; productIds: string[] }
+  | { type: 'resized-downloaded-image'; requestId: number; bytes: Uint8Array | null };
 
 type MainToUiMessage =
   | { type: 'plugin-ready' }
@@ -92,7 +114,9 @@ type MainToUiMessage =
   | { type: 'product-image'; id: string; bytes: Uint8Array | null }
   | { type: 'image-error'; id: string; message: string }
   | { type: 'template-state'; state: TemplateState }
-  | { type: 'generate-result'; created: number; error?: string };
+  | { type: 'generate-result'; created: number; error?: string }
+  | { type: 'import-image-result'; downloaded: number; failed: number; withoutUrl: number; failures: SkippedCsvRow[] }
+  | { type: 'resize-downloaded-image'; requestId: number; bytes: Uint8Array };
 
 const UI_WIDTH = 360;
 const UI_HEIGHT = 640;
@@ -168,6 +192,13 @@ function isUiMessage(value: unknown): value is UiToMainMessage {
     return typeof value.csv === 'string';
   }
 
+  if (value.type === 'import-excel') {
+    if (typeof value.error === 'string') {
+      return value.error.trim() !== '' && !('entries' in value);
+    }
+    return Array.isArray(value.entries) && value.entries.every(isExcelImportEntry);
+  }
+
   if (value.type === 'set-product-image') {
     return typeof value.id === 'string' && value.bytes instanceof Uint8Array;
   }
@@ -184,7 +215,42 @@ function isUiMessage(value: unknown): value is UiToMainMessage {
     return typeof value.templateId === 'string' && isStringList(value.productIds);
   }
 
+  if (value.type === 'resized-downloaded-image') {
+    return typeof value.requestId === 'number' && (value.bytes === null || value.bytes instanceof Uint8Array);
+  }
+
   return false;
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+function isExcelImportRecord(value: unknown): value is NormalizedImportRecord {
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  return (
+    isPositiveInteger(value.row) &&
+    typeof value.name === 'string' &&
+    typeof value.price === 'string' &&
+    typeof value.category === 'string' &&
+    typeof value.description === 'string' &&
+    (value.imageUrl === null || typeof value.imageUrl === 'string')
+  );
+}
+
+function isExcelImportEntry(value: unknown): value is CatalogImportEntry {
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  if (value.kind === 'skip') {
+    return isPositiveInteger(value.row) && typeof value.reason === 'string' && value.reason.trim() !== '';
+  }
+
+  return value.kind === 'product' && isExcelImportRecord(value.record);
 }
 
 function isStringList(value: unknown): value is string[] {
@@ -235,8 +301,66 @@ function readCatalog(): Product[] {
   }
 }
 
+const CATALOG_BYTE_BUDGET = 90 * 1024;
+const CATALOG_FULL_IMPORT_MESSAGE = 'The catalog is full. Remove some products before importing more.';
+const CATALOG_FULL_IMAGE_MESSAGE = 'The catalog is full. Remove some products before adding an image.';
+
+class CatalogCapacityError extends Error {
+  constructor() {
+    super('CatalogCapacityError');
+    this.name = 'CatalogCapacityError';
+  }
+}
+
+function isCatalogCapacityError(error: unknown): error is CatalogCapacityError {
+  return error instanceof CatalogCapacityError;
+}
+
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 function writeCatalog(products: Product[]): void {
-  figma.root.setPluginData(CATALOG_KEY, JSON.stringify(products));
+  const serialized = JSON.stringify(products);
+  const nextBytes = utf8ByteLength(serialized);
+  if (nextBytes > CATALOG_BYTE_BUDGET) {
+    const storedBytes = utf8ByteLength(figma.root.getPluginData(CATALOG_KEY));
+    if (nextBytes >= storedBytes) {
+      throw new CatalogCapacityError();
+    }
+  }
+
+  figma.root.setPluginData(CATALOG_KEY, serialized);
+}
+
+function updateCatalog(change: (products: Product[]) => Product[] | null): Product[] | null {
+  const products = readCatalog();
+  const nextProducts = change(products);
+  if (!nextProducts) {
+    return null;
+  }
+
+  writeCatalog(nextProducts);
+  return nextProducts;
 }
 
 function postToUi(message: MainToUiMessage): void {
@@ -397,32 +521,102 @@ function postImportResult(imported: number, skipped: SkippedCsvRow[], error?: st
   postToUi({ type: 'import-result', imported, skipped, error });
 }
 
-function importCsv(csv: string): void {
+function normalizedImageUrl(value: string | null): string | null {
+  if (!value) {
+    return null;
+  }
+  const url = value.trim();
+  return url === '' ? null : url;
+}
+
+function importCatalogEntries(entries: CatalogImportEntry[]): ImportedProductLink[] {
+  const skipped: SkippedCsvRow[] = [];
+  const accepted: { input: ProductInput; row: number; imageUrl: string | null }[] = [];
+
+  for (const entry of entries) {
+    if (entry.kind === 'skip') {
+      skipped.push({ row: entry.row, reason: entry.reason });
+      continue;
+    }
+
+    const name = entry.record.name.trim();
+    if (!name) {
+      skipped.push({ row: entry.record.row, reason: 'Name is required.' });
+      continue;
+    }
+
+    accepted.push({
+      input: {
+        name,
+        price: entry.record.price.trim(),
+        category: entry.record.category.trim(),
+        description: entry.record.description.trim(),
+      },
+      row: entry.record.row,
+      imageUrl: normalizedImageUrl(entry.record.imageUrl),
+    });
+  }
+
+  if (accepted.length === 0) {
+    const error = skipped.length === 0 ? 'The file has no products to import.' : undefined;
+    postImportResult(0, skipped, error);
+    return [];
+  }
+
+  const existingProducts = readCatalog();
+  const importedProducts = accepted.map((item, index) => ({
+    id: createImportedProductId(index),
+    name: item.input.name,
+    price: item.input.price,
+    category: item.input.category,
+    description: item.input.description,
+    imageHash: null,
+  }));
+  const links = importedProducts.map((product, index) => ({
+    id: product.id,
+    row: accepted[index].row,
+    imageUrl: accepted[index].imageUrl,
+  }));
+  const nextProducts = [...importedProducts, ...existingProducts];
+
+  try {
+    writeCatalog(nextProducts);
+  } catch (error) {
+    postImportResult(0, [], isCatalogCapacityError(error) ? CATALOG_FULL_IMPORT_MESSAGE : 'Could not save the catalog.');
+    return [];
+  }
+
+  postImportResult(importedProducts.length, skipped);
+  postToUi({ type: 'catalog-updated', products: nextProducts });
+  return links;
+}
+
+function importCsv(csv: string): ImportedProductLink[] {
   const parsed = parseCsvDocument(csv);
   if ('error' in parsed) {
     postImportResult(0, [], parsed.error);
-    return;
+    return [];
   }
 
   const headerIndex = parsed.records.findIndex((record) => !isBlankRecord(record.fields));
   if (headerIndex === -1) {
     postImportResult(0, [], 'The file is empty.');
-    return;
+    return [];
   }
 
   const header = parsed.records[headerIndex];
   const nameIndex = columnIndex(header.fields, 'name');
   if (nameIndex === -1) {
     postImportResult(0, [], 'The file needs a header row with a name column.');
-    return;
+    return [];
   }
 
   const priceIndex = columnIndex(header.fields, 'price');
   const categoryIndex = columnIndex(header.fields, 'category');
   const descriptionIndex = columnIndex(header.fields, 'description');
+  const imageUrlIndex = columnIndex(header.fields, 'image url');
   const columnCount = header.fields.length;
-  const skipped: SkippedCsvRow[] = [];
-  const inputs: ProductInput[] = [];
+  const entries: CatalogImportEntry[] = [];
 
   for (const record of parsed.records.slice(headerIndex + 1)) {
     if (isBlankRecord(record.fields)) {
@@ -431,53 +625,408 @@ function importCsv(csv: string): void {
 
     const hasExtraValue = record.fields.slice(columnCount).some((field) => field.trim() !== '');
     if (hasExtraValue) {
-      skipped.push({
+      entries.push({
+        kind: 'skip',
         row: record.startLine,
         reason: 'The number of columns does not match the header.',
       });
       continue;
     }
 
-    const name = fieldAt(record.fields, nameIndex).trim();
-    if (!name) {
-      skipped.push({ row: record.startLine, reason: 'Name is required.' });
-      continue;
-    }
-
-    inputs.push({
-      name,
-      price: fieldAt(record.fields, priceIndex).trim(),
-      category: fieldAt(record.fields, categoryIndex).trim(),
-      description: fieldAt(record.fields, descriptionIndex).trim(),
+    entries.push({
+      kind: 'product',
+      record: {
+        row: record.startLine,
+        name: fieldAt(record.fields, nameIndex),
+        price: fieldAt(record.fields, priceIndex),
+        category: fieldAt(record.fields, categoryIndex),
+        description: fieldAt(record.fields, descriptionIndex),
+        imageUrl: imageUrlIndex === -1 ? null : fieldAt(record.fields, imageUrlIndex),
+      },
     });
   }
 
-  if (inputs.length === 0) {
-    const error = skipped.length === 0 ? 'The file has no products to import.' : undefined;
-    postImportResult(0, skipped, error);
+  return importCatalogEntries(entries);
+}
+
+const IMPORT_IN_PROGRESS_MESSAGE = 'An import is already in progress.';
+const MAX_DOWNLOAD_EDGE = 1600;
+const DOWNLOAD_RESIZE_TIMEOUT_MS = 30000;
+// Source files above this size are rejected before they are sent to the UI canvas.
+const MAX_DOWNLOAD_SOURCE_BYTES = 20 * 1024 * 1024;
+
+declare function setTimeout(callback: () => void, delay: number): number;
+declare function clearTimeout(timeoutId: number): void;
+
+let importInFlight = false;
+let downloadResizeRequestId = 0;
+let pendingDownloadResize: {
+  requestId: number;
+  resolve: (bytes: Uint8Array | null) => void;
+  timer: number;
+} | null = null;
+
+function settleDownloadResize(requestId: number, bytes: Uint8Array | null): void {
+  const pending = pendingDownloadResize;
+  if (!pending || pending.requestId !== requestId) {
     return;
   }
 
-  const existingProducts = readCatalog();
-  const importedProducts = inputs.map((input, index) => ({
-    id: createImportedProductId(index),
-    name: input.name,
-    price: input.price,
-    category: input.category,
-    description: input.description,
-    imageHash: null,
-  }));
-  const nextProducts = [...importedProducts, ...existingProducts];
+  pendingDownloadResize = null;
+  clearTimeout(pending.timer);
+  pending.resolve(bytes);
+}
 
+function requestDownloadedResize(bytes: Uint8Array): Promise<Uint8Array | null> {
+  const requestId = downloadResizeRequestId + 1;
+  downloadResizeRequestId = requestId;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      settleDownloadResize(requestId, null);
+    }, DOWNLOAD_RESIZE_TIMEOUT_MS);
+    pendingDownloadResize = { requestId, resolve, timer };
+    try {
+      postToUi({ type: 'resize-downloaded-image', requestId, bytes });
+    } catch {
+      settleDownloadResize(requestId, null);
+    }
+  });
+}
+
+function downloadErrorMessage(error: unknown): string {
+  if (typeof error === 'string' && error.trim() !== '') {
+    return error.trim();
+  }
+
+  if (isRecord(error) && typeof error.message === 'string' && error.message.trim() !== '') {
+    return error.message.trim();
+  }
+
+  return 'Could not download the image.';
+}
+
+async function prepareDownloadedImage(image: Image): Promise<
+  | { image: Image; bytes: Uint8Array; originalWidth: number; originalHeight: number; originalBytes: number; usedCanvas: false }
+  | { resized: Uint8Array; originalWidth: number; originalHeight: number; originalBytes: number; usedCanvas: true }
+  | { reason: string }
+> {
+  let size: { width: number; height: number };
+  let bytes: Uint8Array;
   try {
-    writeCatalog(nextProducts);
-  } catch {
-    postImportResult(0, [], 'Could not save the catalog.');
+    size = await image.getSizeAsync();
+    bytes = await image.getBytesAsync();
+  } catch (error) {
+    return { reason: downloadErrorMessage(error) };
+  }
+
+  const largestEdge = Math.max(size.width, size.height);
+  if (largestEdge <= MAX_DOWNLOAD_EDGE && bytes.byteLength <= MAX_IMAGE_BYTES) {
+    return {
+      image,
+      bytes,
+      originalWidth: size.width,
+      originalHeight: size.height,
+      originalBytes: bytes.byteLength,
+      usedCanvas: false,
+    };
+  }
+
+  if (bytes.byteLength > MAX_DOWNLOAD_SOURCE_BYTES) {
+    return { reason: 'The image is too large.' };
+  }
+
+  const resized = await requestDownloadedResize(bytes);
+  if (!resized || resized.byteLength === 0) {
+    return { reason: 'Could not download the image.' };
+  }
+  if (resized.byteLength > MAX_IMAGE_BYTES) {
+    return { reason: 'The image is too large.' };
+  }
+
+  return {
+    resized,
+    originalWidth: size.width,
+    originalHeight: size.height,
+    originalBytes: bytes.byteLength,
+    usedCanvas: true,
+  };
+}
+
+function imageUrlFailure(value: string): string | null {
+  if (/\s/.test(value)) {
+    return 'The image URL is not valid.';
+  }
+
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(value);
+  if (!scheme) {
+    return 'The image URL is not valid.';
+  }
+
+  if (scheme[1].toLowerCase() !== 'https') {
+    return 'The image URL must use HTTPS.';
+  }
+
+  const remainder = value.slice(scheme[0].length);
+  const host = remainder.startsWith('//') ? remainder.slice(2).split(/[/?#]/)[0] : '';
+  if (!host) {
+    return 'The image URL is not valid.';
+  }
+
+  return null;
+}
+
+const MANUAL_IMAGE_CHANGED_MESSAGE = 'The image was changed manually.';
+let manualImageSerial = 0;
+const manualImageEdits = new Map<string, number>();
+const productImageWork = new Map<string, Promise<void>>();
+
+function beginManualImageEdit(productId: string): { serial: number; previous: number } {
+  const previous = manualImageEdits.get(productId) ?? 0;
+  manualImageSerial += 1;
+  manualImageEdits.set(productId, manualImageSerial);
+  return { serial: manualImageSerial, previous };
+}
+
+function manualImageEditIsCurrent(productId: string, serial: number): boolean {
+  return manualImageEdits.get(productId) === serial;
+}
+
+function restoreManualImageEdit(productId: string, serial: number, previous: number): void {
+  if (manualImageEdits.get(productId) !== serial) {
+    return;
+  }
+  if (previous === 0) {
+    manualImageEdits.delete(productId);
+    return;
+  }
+  manualImageEdits.set(productId, previous);
+}
+
+function clearManualImageEdit(productId: string): void {
+  manualImageEdits.delete(productId);
+}
+
+function enqueueProductImageWork(productId: string, work: () => Promise<void>): Promise<void> {
+  const previous = productImageWork.get(productId) ?? Promise.resolve();
+  const run = previous.then(work, work);
+  const settled = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  productImageWork.set(productId, settled);
+  void settled.then(() => {
+    if (productImageWork.get(productId) === settled) {
+      productImageWork.delete(productId);
+    }
+  });
+  return run;
+}
+
+async function storeDownloadedImage(productId: string, image: Image): Promise<'saved' | { reason: string; stop: boolean }> {
+  const manualSerialAtStart = manualImageEdits.get(productId) ?? 0;
+  const before = readCatalog();
+  const existing = before.find((item) => item.id === productId);
+  if (!existing) {
+    return { reason: 'The product is no longer in the catalog.', stop: false };
+  }
+  if (existing.imageHash !== null) {
+    return { reason: 'The product already has an image.', stop: false };
+  }
+
+  const prepared = await prepareDownloadedImage(image);
+  if ('reason' in prepared) {
+    return { reason: prepared.reason, stop: false };
+  }
+  if ((manualImageEdits.get(productId) ?? 0) !== manualSerialAtStart) {
+    return { reason: MANUAL_IMAGE_CHANGED_MESSAGE, stop: false };
+  }
+
+  const preparedCatalog = readCatalog();
+  const preparedProduct = preparedCatalog.find((item) => item.id === productId);
+  if (!preparedProduct) {
+    return { reason: 'The product is no longer in the catalog.', stop: false };
+  }
+  if (preparedProduct.imageHash !== null) {
+    return { reason: 'The product already has an image.', stop: false };
+  }
+
+  let finalImage: Image;
+  let finalBytes: Uint8Array;
+  if ('resized' in prepared) {
+    try {
+      finalImage = figma.createImage(prepared.resized);
+      finalBytes = prepared.resized;
+    } catch (error) {
+      return { reason: downloadErrorMessage(error), stop: false };
+    }
+  } else {
+    finalImage = prepared.image;
+    finalBytes = prepared.bytes;
+  }
+
+  let outcome: 'saved' | { reason: string; stop: boolean } = {
+    reason: 'Could not download the image.',
+    stop: false,
+  };
+  await enqueueProductImageWork(productId, async () => {
+    if ((manualImageEdits.get(productId) ?? 0) !== manualSerialAtStart) {
+      outcome = { reason: MANUAL_IMAGE_CHANGED_MESSAGE, stop: false };
+      return;
+    }
+
+    const readyProduct = readCatalog().find((item) => item.id === productId);
+    if (!readyProduct) {
+      outcome = { reason: 'The product is no longer in the catalog.', stop: false };
+      return;
+    }
+    if (readyProduct.imageHash !== null) {
+      outcome = { reason: 'The product already has an image.', stop: false };
+      return;
+    }
+
+    let anchor: { rect: RectangleNode; created: boolean };
+    try {
+      anchor = await attachImage(productId, finalImage.hash);
+    } catch (error) {
+      outcome = { reason: downloadErrorMessage(error), stop: false };
+      return;
+    }
+
+    let nextProducts: Product[] | null;
+    try {
+      nextProducts = updateCatalog((products) => {
+        if ((manualImageEdits.get(productId) ?? 0) !== manualSerialAtStart) {
+          return null;
+        }
+        const current = products.find((item) => item.id === productId);
+        if (!current || current.imageHash !== null) {
+          return null;
+        }
+        return products.map((item) => {
+          if (item.id !== productId) {
+            return item;
+          }
+          return { ...item, imageHash: finalImage.hash };
+        });
+      });
+    } catch (error) {
+      restoreAnchor(anchor.rect, null, anchor.created);
+      outcome = {
+        reason: isCatalogCapacityError(error) ? CATALOG_FULL_IMAGE_MESSAGE : 'Could not save the catalog.',
+        stop: true,
+      };
+      return;
+    }
+
+    if (!nextProducts) {
+      settleUnsavedAnchor(anchor.rect, anchor.created, productId);
+      const saved = readCatalog().find((item) => item.id === productId);
+      if (!saved) {
+        outcome = { reason: 'The product is no longer in the catalog.', stop: false };
+        return;
+      }
+      outcome = {
+        reason: (manualImageEdits.get(productId) ?? 0) !== manualSerialAtStart
+          ? MANUAL_IMAGE_CHANGED_MESSAGE
+          : 'The product already has an image.',
+        stop: false,
+      };
+      return;
+    }
+
+    postToUi({ type: 'catalog-updated', products: nextProducts });
+    postToUi({ type: 'product-image', id: productId, bytes: finalBytes });
+    outcome = 'saved';
+  });
+
+  return outcome;
+}
+
+async function downloadImportedImages(links: ImportedProductLink[]): Promise<void> {
+  const pending = links.filter((link) => link.imageUrl);
+  if (pending.length === 0) {
     return;
   }
 
-  postImportResult(importedProducts.length, skipped);
-  postToUi({ type: 'catalog-updated', products: nextProducts });
+  const withoutUrl = links.length - pending.length;
+  const failures: SkippedCsvRow[] = [];
+  let downloaded = 0;
+  let failed = 0;
+  let stop = false;
+
+  for (const link of pending) {
+    const imageUrl = link.imageUrl;
+    if (!imageUrl || stop) {
+      failed += 1;
+      failures.push({
+        row: link.row,
+        reason: stop ? 'Could not save the catalog.' : 'The image URL is not valid.',
+      });
+      continue;
+    }
+
+    const reason = imageUrlFailure(imageUrl);
+    if (reason) {
+      failed += 1;
+      failures.push({ row: link.row, reason });
+      continue;
+    }
+
+    try {
+      const image = await figma.createImageAsync(imageUrl);
+      const outcome = await storeDownloadedImage(link.id, image);
+      if (outcome === 'saved') {
+        downloaded += 1;
+        continue;
+      }
+      failed += 1;
+      failures.push({ row: link.row, reason: outcome.reason });
+      stop = outcome.stop;
+    } catch (error) {
+      failed += 1;
+      failures.push({ row: link.row, reason: downloadErrorMessage(error) });
+    }
+  }
+
+  postToUi({
+    type: 'import-image-result',
+    downloaded,
+    failed,
+    withoutUrl,
+    failures,
+  });
+}
+
+async function runCatalogImport(loadLinks: () => ImportedProductLink[]): Promise<void> {
+  if (importInFlight) {
+    postImportResult(0, [], IMPORT_IN_PROGRESS_MESSAGE);
+    return;
+  }
+
+  importInFlight = true;
+  try {
+    const links = loadLinks();
+    if (links.length > 0) {
+      await downloadImportedImages(links);
+    }
+  } finally {
+    importInFlight = false;
+  }
+}
+
+async function importCsvWithImages(csv: string): Promise<void> {
+  await runCatalogImport(() => importCsv(csv));
+}
+
+async function importExcelWithImages(payload: { error: string } | { entries: CatalogImportEntry[] }): Promise<void> {
+  await runCatalogImport(() => {
+    if ('error' in payload) {
+      postImportResult(0, [], payload.error);
+      return [];
+    }
+
+    return importCatalogEntries(payload.entries);
+  });
 }
 
 function imageFill(hash: string): ImagePaint {
@@ -597,19 +1146,55 @@ async function attachImage(productId: string, hash: string): Promise<{ rect: Rec
 
 function restoreAnchor(rect: RectangleNode, previousHash: string | null, created: boolean): void {
   if (created || !previousHash) {
-    const parent = rect.parent;
-    if (parent && parent.type === 'FRAME') {
-      parent.locked = false;
-    }
-    rect.locked = false;
-    rect.remove();
-    if (parent && parent.type === 'FRAME') {
-      parent.locked = true;
-    }
+    discardAnchorRect(rect);
     return;
   }
 
   paintAnchor(rect, previousHash);
+}
+
+function discardAnchorRect(rect: RectangleNode): void {
+  if (rect.removed) {
+    return;
+  }
+
+  const parent = rect.parent;
+  const library = parent && parent.type === 'FRAME' ? parent : null;
+  if (library) {
+    library.locked = false;
+  }
+  rect.locked = false;
+  rect.remove();
+  if (library && !library.removed) {
+    library.locked = true;
+  }
+}
+
+function settleUnsavedAnchor(rect: RectangleNode, created: boolean, productId: string): void {
+  if (rect.removed) {
+    return;
+  }
+
+  const saved = readCatalog().find((item) => item.id === productId);
+  const parent = rect.parent;
+  const library = parent && parent.type === 'FRAME' ? parent : null;
+  const live = library ? findAnchor(library, productId) : null;
+  if (saved && saved.imageHash) {
+    const keeper = live && !live.removed ? live : rect;
+    if (created && live && live.id !== rect.id) {
+      discardAnchorRect(rect);
+    }
+    if (!keeper.removed) {
+      paintAnchor(keeper, saved.imageHash);
+    }
+    return;
+  }
+
+  if (!saved && !created) {
+    return;
+  }
+
+  discardAnchorRect(rect);
 }
 
 async function setProductImage(productId: string, bytes: Uint8Array): Promise<void> {
@@ -639,31 +1224,69 @@ async function setProductImage(productId: string, bytes: Uint8Array): Promise<vo
   }
 
   const previousHash = product.imageHash;
-  let anchor: { rect: RectangleNode; created: boolean } | null = null;
-  try {
-    anchor = await attachImage(productId, image.hash);
-  } catch {
-    postToUi({ type: 'image-error', id: productId, message: 'Could not save the image.' });
-    return;
-  }
-
-  const nextProducts = products.map((item) => {
-    if (item.id !== productId) {
-      return item;
+  const claim = beginManualImageEdit(productId);
+  await enqueueProductImageWork(productId, async () => {
+    if (!manualImageEditIsCurrent(productId, claim.serial)) {
+      return;
     }
-    return { ...item, imageHash: image.hash };
+
+    let anchor: { rect: RectangleNode; created: boolean };
+    try {
+      anchor = await attachImage(productId, image.hash);
+    } catch {
+      restoreManualImageEdit(productId, claim.serial, claim.previous);
+      postToUi({ type: 'image-error', id: productId, message: 'Could not save the image.' });
+      return;
+    }
+
+    if (!manualImageEditIsCurrent(productId, claim.serial)) {
+      settleUnsavedAnchor(anchor.rect, anchor.created, productId);
+      return;
+    }
+
+    let nextProducts: Product[] | null;
+    try {
+      nextProducts = updateCatalog((latest) => {
+        if (!manualImageEditIsCurrent(productId, claim.serial)) {
+          return null;
+        }
+        const current = latest.find((item) => item.id === productId);
+        if (!current) {
+          return null;
+        }
+        return latest.map((item) => {
+          if (item.id !== productId) {
+            return item;
+          }
+          return { ...item, imageHash: image.hash };
+        });
+      });
+    } catch (error) {
+      restoreManualImageEdit(productId, claim.serial, claim.previous);
+      const savedHash = readCatalog().find((item) => item.id === productId)?.imageHash ?? previousHash;
+      restoreAnchor(anchor.rect, savedHash, anchor.created);
+      postToUi({
+        type: 'image-error',
+        id: productId,
+        message: isCatalogCapacityError(error) ? CATALOG_FULL_IMAGE_MESSAGE : 'Could not save the catalog.',
+      });
+      return;
+    }
+
+    if (!nextProducts) {
+      if (!manualImageEditIsCurrent(productId, claim.serial)) {
+        settleUnsavedAnchor(anchor.rect, anchor.created, productId);
+        return;
+      }
+      clearManualImageEdit(productId);
+      settleUnsavedAnchor(anchor.rect, anchor.created, productId);
+      postToUi({ type: 'image-error', id: productId, message: 'Could not find that product.' });
+      return;
+    }
+
+    postToUi({ type: 'product-image', id: productId, bytes });
+    postToUi({ type: 'catalog-updated', products: nextProducts });
   });
-
-  try {
-    writeCatalog(nextProducts);
-  } catch {
-    restoreAnchor(anchor.rect, previousHash, anchor.created);
-    postToUi({ type: 'image-error', id: productId, message: 'Could not save the catalog.' });
-    return;
-  }
-
-  postToUi({ type: 'product-image', id: productId, bytes });
-  postToUi({ type: 'catalog-updated', products: nextProducts });
 }
 
 async function removeProductImage(productId: string): Promise<void> {
@@ -679,6 +1302,7 @@ async function removeProductImage(productId: string): Promise<void> {
     return;
   }
 
+  const claim = beginManualImageEdit(productId);
   const nextProducts = products.map((item) => {
     if (item.id !== productId) {
       return item;
@@ -689,6 +1313,7 @@ async function removeProductImage(productId: string): Promise<void> {
   try {
     writeCatalog(nextProducts);
   } catch {
+    restoreManualImageEdit(productId, claim.serial, claim.previous);
     postToUi({ type: 'image-error', id: productId, message: 'Could not save the catalog.' });
     return;
   }
@@ -770,8 +1395,11 @@ function createProduct(input: ProductInput): void {
 
   try {
     writeCatalog(products);
-  } catch {
-    postToUi({ type: 'catalog-error', message: 'Could not save the catalog.' });
+  } catch (error) {
+    postToUi({
+      type: 'catalog-error',
+      message: isCatalogCapacityError(error) ? CATALOG_FULL_IMPORT_MESSAGE : 'Could not save the catalog.',
+    });
     return;
   }
 
@@ -794,6 +1422,8 @@ async function deleteProduct(id: string): Promise<void> {
     postToUi({ type: 'catalog-error', message: 'Could not save the catalog.' });
     return;
   }
+
+  clearManualImageEdit(id);
 
   if (removed.imageHash) {
     try {
@@ -1741,7 +2371,17 @@ figma.ui.onmessage = (message: unknown) => {
   }
 
   if (message.type === 'import-csv') {
-    importCsv(message.csv);
+    void importCsvWithImages(message.csv);
+    return;
+  }
+
+  if (message.type === 'import-excel') {
+    void importExcelWithImages(message);
+    return;
+  }
+
+  if (message.type === 'resized-downloaded-image') {
+    settleDownloadResize(message.requestId, message.bytes);
     return;
   }
 
