@@ -95,7 +95,7 @@ type CatalogImportEntry =
 type UiToMainMessage =
   | { type: 'ui-ready' }
   | { type: 'close-plugin' }
-  | { type: 'create-product'; product: ProductInput }
+  | { type: 'create-product'; product: ProductInput; image?: Uint8Array }
   | { type: 'delete-product'; id: string }
   | { type: 'import-csv'; csv: string }
   | { type: 'import-excel'; error: string }
@@ -103,19 +103,21 @@ type UiToMainMessage =
   | { type: 'set-product-image'; id: string; bytes: Uint8Array }
   | { type: 'remove-product-image'; id: string }
   | { type: 'set-layer-mapping'; field: TemplateField; nodeId: string | null }
-  | { type: 'generate-cards'; templateId: string; productIds: string[] }
+  | { type: 'generate-cards'; templateId: string; productIds: string[]; columns?: number }
   | { type: 'resized-downloaded-image'; requestId: number; bytes: Uint8Array | null };
 
 type MainToUiMessage =
   | { type: 'plugin-ready' }
   | { type: 'catalog-updated'; products: Product[] }
   | { type: 'catalog-error'; message: string }
+  | { type: 'create-product-error'; message: string }
   | { type: 'import-result'; imported: number; skipped: SkippedCsvRow[]; error?: string }
   | { type: 'product-image'; id: string; bytes: Uint8Array | null }
   | { type: 'image-error'; id: string; message: string }
   | { type: 'template-state'; state: TemplateState }
   | { type: 'generate-result'; created: number; error?: string }
   | { type: 'import-image-result'; downloaded: number; failed: number; withoutUrl: number; failures: SkippedCsvRow[] }
+  | { type: 'import-idle' }
   | { type: 'resize-downloaded-image'; requestId: number; bytes: Uint8Array };
 
 const UI_WIDTH = 360;
@@ -131,8 +133,13 @@ const TEXT_TEMPLATE_FIELDS = ['name', 'price', 'category', 'description'] as con
 const GENERATED_CARD_ROLE = 'generated-card';
 const GENERATED_TEMPLATE_KEY = 'templateId';
 const CARD_GAP = 24;
-const GRID_COLUMNS = 3;
 const CARD_OFFSET = 80;
+
+type GridColumns = 2 | 3 | 4;
+
+function gridColumns(value: unknown): GridColumns {
+  return value === 2 || value === 3 || value === 4 ? value : 2;
+}
 
 figma.showUI(__html__, {
   width: UI_WIDTH,
@@ -181,7 +188,7 @@ function isUiMessage(value: unknown): value is UiToMainMessage {
   }
 
   if (value.type === 'create-product') {
-    return isProductInput(value.product);
+    return isProductInput(value.product) && (!('image' in value) || value.image instanceof Uint8Array);
   }
 
   if (value.type === 'delete-product') {
@@ -303,6 +310,7 @@ function readCatalog(): Product[] {
 
 const CATALOG_BYTE_BUDGET = 90 * 1024;
 const CATALOG_FULL_IMPORT_MESSAGE = 'The catalog is full. Remove some products before importing more.';
+const CATALOG_FULL_CREATE_MESSAGE = 'The catalog is full. Remove some products before adding a product.';
 const CATALOG_FULL_IMAGE_MESSAGE = 'The catalog is full. Remove some products before adding an image.';
 
 class CatalogCapacityError extends Error {
@@ -693,6 +701,56 @@ function requestDownloadedResize(bytes: Uint8Array): Promise<Uint8Array | null> 
   });
 }
 
+const UNSUPPORTED_IMAGE_TYPE_MESSAGE = 'Image type is unsupported';
+
+function isWebpBytes(bytes: Uint8Array): boolean {
+  return bytes.length >= 12
+    && bytes[0] === 0x52
+    && bytes[1] === 0x49
+    && bytes[2] === 0x46
+    && bytes[3] === 0x46
+    && bytes[8] === 0x57
+    && bytes[9] === 0x45
+    && bytes[10] === 0x42
+    && bytes[11] === 0x50;
+}
+
+function declaredContentLength(headers: { [name: string]: string }): number {
+  const value = headers['content-length'] ?? headers['Content-Length'];
+  return Number(value);
+}
+
+async function downloadImageBytes(url: string): Promise<Uint8Array | { reason: string }> {
+  let response: FetchResponse;
+  try {
+    response = await fetch(url);
+  } catch {
+    return { reason: 'Could not download the image.' };
+  }
+
+  if (!response.ok) {
+    return { reason: 'Could not download the image.' };
+  }
+
+  const declaredLength = declaredContentLength(response.headersObject ?? {});
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_DOWNLOAD_SOURCE_BYTES) {
+    return { reason: 'The image is too large.' };
+  }
+
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await response.arrayBuffer());
+  } catch {
+    return { reason: 'Could not download the image.' };
+  }
+
+  if (bytes.byteLength > MAX_DOWNLOAD_SOURCE_BYTES) {
+    return { reason: 'The image is too large.' };
+  }
+
+  return bytes;
+}
+
 function downloadErrorMessage(error: unknown): string {
   if (typeof error === 'string' && error.trim() !== '') {
     return error.trim();
@@ -942,6 +1000,33 @@ async function storeDownloadedImage(productId: string, image: Image): Promise<'s
   return outcome;
 }
 
+async function storeDownloadedWebp(productId: string, imageUrl: string): Promise<'saved' | { reason: string; stop: boolean }> {
+  const downloaded = await downloadImageBytes(imageUrl);
+  if ('reason' in downloaded) {
+    return { reason: downloaded.reason, stop: false };
+  }
+  if (!isWebpBytes(downloaded)) {
+    return { reason: UNSUPPORTED_IMAGE_TYPE_MESSAGE, stop: false };
+  }
+
+  const converted = await requestDownloadedResize(downloaded);
+  if (!converted || converted.byteLength === 0) {
+    return { reason: 'Could not download the image.', stop: false };
+  }
+  if (converted.byteLength > MAX_IMAGE_BYTES) {
+    return { reason: 'The image is too large.', stop: false };
+  }
+
+  let image: Image;
+  try {
+    image = figma.createImage(converted);
+  } catch (error) {
+    return { reason: downloadErrorMessage(error), stop: false };
+  }
+
+  return storeDownloadedImage(productId, image);
+}
+
 async function downloadImportedImages(links: ImportedProductLink[]): Promise<void> {
   const pending = links.filter((link) => link.imageUrl);
   if (pending.length === 0) {
@@ -983,8 +1068,25 @@ async function downloadImportedImages(links: ImportedProductLink[]): Promise<voi
       failures.push({ row: link.row, reason: outcome.reason });
       stop = outcome.stop;
     } catch (error) {
+      const message = downloadErrorMessage(error);
+      if (message === UNSUPPORTED_IMAGE_TYPE_MESSAGE) {
+        try {
+          const outcome = await storeDownloadedWebp(link.id, imageUrl);
+          if (outcome === 'saved') {
+            downloaded += 1;
+            continue;
+          }
+          failed += 1;
+          failures.push({ row: link.row, reason: outcome.reason });
+          stop = outcome.stop;
+        } catch {
+          failed += 1;
+          failures.push({ row: link.row, reason: 'Could not download the image.' });
+        }
+        continue;
+      }
       failed += 1;
-      failures.push({ row: link.row, reason: downloadErrorMessage(error) });
+      failures.push({ row: link.row, reason: message });
     }
   }
 
@@ -1011,6 +1113,7 @@ async function runCatalogImport(loadLinks: () => ImportedProductLink[]): Promise
     }
   } finally {
     importInFlight = false;
+    postToUi({ type: 'import-idle' });
   }
 }
 
@@ -1398,12 +1501,79 @@ function createProduct(input: ProductInput): void {
   } catch (error) {
     postToUi({
       type: 'catalog-error',
-      message: isCatalogCapacityError(error) ? CATALOG_FULL_IMPORT_MESSAGE : 'Could not save the catalog.',
+      message: isCatalogCapacityError(error) ? CATALOG_FULL_CREATE_MESSAGE : 'Could not save the catalog.',
     });
     return;
   }
 
   postToUi({ type: 'catalog-updated', products });
+}
+
+async function createProductWithImage(input: ProductInput, bytes: Uint8Array): Promise<void> {
+  const name = input.name.trim();
+  if (!name) {
+    postToUi({ type: 'catalog-error', message: 'Name is required.' });
+    return;
+  }
+
+  if (bytes.byteLength === 0) {
+    postToUi({ type: 'create-product-error', message: 'Use a PNG, JPEG, GIF, or WebP.' });
+    return;
+  }
+
+  if (bytes.byteLength > MAX_IMAGE_BYTES) {
+    postToUi({ type: 'create-product-error', message: 'The image is too large.' });
+    return;
+  }
+
+  const productId = createProductId();
+  let image: Image;
+  try {
+    image = figma.createImage(bytes);
+  } catch {
+    postToUi({ type: 'create-product-error', message: 'Could not save the image.' });
+    return;
+  }
+
+  let anchor: { rect: RectangleNode; created: boolean };
+  try {
+    anchor = await attachImage(productId, image.hash);
+  } catch {
+    postToUi({ type: 'create-product-error', message: 'Could not save the image.' });
+    return;
+  }
+
+  const product: Product = {
+    id: productId,
+    name,
+    price: input.price.trim(),
+    category: input.category.trim(),
+    description: input.description.trim(),
+    imageHash: image.hash,
+  };
+  const products = [product, ...readCatalog()];
+
+  try {
+    writeCatalog(products);
+  } catch (error) {
+    try {
+      restoreAnchor(anchor.rect, null, anchor.created);
+    } catch {
+      try {
+        discardAnchorRect(anchor.rect);
+      } catch {
+        // The catalog write was rejected. The anchor could not be removed.
+      }
+    }
+    postToUi({
+      type: 'catalog-error',
+      message: isCatalogCapacityError(error) ? CATALOG_FULL_CREATE_MESSAGE : 'Could not save the catalog.',
+    });
+    return;
+  }
+
+  postToUi({ type: 'catalog-updated', products });
+  postToUi({ type: 'product-image', id: productId, bytes });
 }
 
 async function deleteProduct(id: string): Promise<void> {
@@ -1419,7 +1589,7 @@ async function deleteProduct(id: string): Promise<void> {
   try {
     writeCatalog(nextProducts);
   } catch {
-    postToUi({ type: 'catalog-error', message: 'Could not save the catalog.' });
+    postToUi({ type: 'image-error', id, message: 'Could not save the catalog.' });
     return;
   }
 
@@ -1504,10 +1674,15 @@ function collectLayers(root: SceneNode): TemplateLayer[] {
 
   const visit = (node: SceneNode, ancestors: string[]) => {
     const path = [...ancestors, node.name].join(' / ');
-    if (node.type === 'TEXT') {
-      layers.push({ id: node.id, name: node.name, path, kind: 'text', hidden: !node.visible });
-    } else if (isImageLayer(node)) {
-      layers.push({ id: node.id, name: node.name, path, kind: 'image', hidden: !node.visible });
+    const hasChildren = 'children' in node && node.children.length > 0;
+    const isStructuralContainer =
+      (node.type === 'FRAME' || node.type === 'COMPONENT') && hasChildren;
+    if (node !== root && !isStructuralContainer) {
+      if (node.type === 'TEXT') {
+        layers.push({ id: node.id, name: node.name, path, kind: 'text', hidden: !node.visible });
+      } else if (isImageLayer(node)) {
+        layers.push({ id: node.id, name: node.name, path, kind: 'image', hidden: !node.visible });
+      }
     }
 
     if (!('children' in node) || (node !== root && node.type === 'INSTANCE')) {
@@ -2159,7 +2334,7 @@ function applyProductText(card: CardCopy, product: Product, targets: TextTarget[
   }
 }
 
-function verifyCardGrid(container: FrameNode, count: number): void {
+function verifyCardGrid(container: FrameNode, count: number, columns: GridColumns): void {
   if (container.children.length !== count || count === 0) {
     throw new Error('Could not generate the cards.');
   }
@@ -2174,8 +2349,8 @@ function verifyCardGrid(container: FrameNode, count: number): void {
     if (Math.abs(card.width - cardWidth) > 0.5 || Math.abs(card.height - cardHeight) > 0.5) {
       throw new Error('The cards could not be arranged in a grid.');
     }
-    const column = index % GRID_COLUMNS;
-    const row = Math.floor(index / GRID_COLUMNS);
+    const column = index % columns;
+    const row = Math.floor(index / columns);
     const expectedX = first.x + column * (cardWidth + CARD_GAP);
     const expectedY = first.y + row * (cardHeight + CARD_GAP);
     if (Math.abs(card.x - expectedX) > 0.5 || Math.abs(card.y - expectedY) > 0.5) {
@@ -2216,7 +2391,7 @@ function selectedTemplateMatches(node: SceneNode, prepared: PreparedCards): bool
   return node.type === 'INSTANCE' && prepared.template.type === 'COMPONENT';
 }
 
-async function createCards(prepared: PreparedCards): Promise<{ created: number; error?: string }> {
+async function createCards(prepared: PreparedCards, columns: GridColumns): Promise<{ created: number; error?: string }> {
   const selection = figma.currentPage.selection;
   const anchor = selection.length === 1 ? selection[0] : null;
   if (!anchor || anchor.id !== prepared.selectionId || !selectedTemplateMatches(anchor, prepared)) {
@@ -2287,8 +2462,8 @@ async function createCards(prepared: PreparedCards): Promise<{ created: number; 
     if (!firstCard) {
       throw new Error('Could not generate the cards.');
     }
-    const columns = Math.min(GRID_COLUMNS, container.children.length);
-    const width = columns * firstCard.width + (columns - 1) * CARD_GAP;
+    const usedColumns = Math.min(columns, container.children.length);
+    const width = usedColumns * firstCard.width + (usedColumns - 1) * CARD_GAP;
     container.resize(width, container.height);
     container.primaryAxisSizingMode = 'FIXED';
     container.counterAxisSizingMode = 'AUTO';
@@ -2296,7 +2471,7 @@ async function createCards(prepared: PreparedCards): Promise<{ created: number; 
       card.visible = true;
     }
     container.visible = true;
-    verifyCardGrid(container, prepared.products.length);
+    verifyCardGrid(container, prepared.products.length, columns);
     prepared.products.forEach((product, index) => {
       const card = container.children[index];
       try {
@@ -2322,7 +2497,7 @@ async function createCards(prepared: PreparedCards): Promise<{ created: number; 
   }
 }
 
-async function generateCards(templateId: string, productIds: string[]): Promise<void> {
+async function generateCards(templateId: string, productIds: string[], columns: GridColumns): Promise<void> {
   if (generationInFlight) {
     return;
   }
@@ -2333,7 +2508,7 @@ async function generateCards(templateId: string, productIds: string[]): Promise<
       postToUi({ type: 'generate-result', created: 0, error: prepared.error });
       return;
     }
-    const result = await createCards(prepared);
+    const result = await createCards(prepared, columns);
     postToUi({ type: 'generate-result', created: result.created, error: result.error });
   } catch {
     postToUi({ type: 'generate-result', created: 0, error: 'Could not generate the cards.' });
@@ -2366,6 +2541,10 @@ figma.ui.onmessage = (message: unknown) => {
   }
 
   if (message.type === 'create-product') {
+    if (message.image instanceof Uint8Array) {
+      void createProductWithImage(message.product, message.image);
+      return;
+    }
     createProduct(message.product);
     return;
   }
@@ -2401,7 +2580,7 @@ figma.ui.onmessage = (message: unknown) => {
   }
 
   if (message.type === 'generate-cards') {
-    void generateCards(message.templateId, message.productIds);
+    void generateCards(message.templateId, message.productIds, gridColumns(message.columns));
     return;
   }
 
