@@ -97,6 +97,7 @@ type UiToMainMessage =
   | { type: 'close-plugin' }
   | { type: 'create-product'; product: ProductInput; image?: Uint8Array }
   | { type: 'delete-product'; id: string }
+  | { type: 'clear-catalog' }
   | { type: 'import-csv'; csv: string }
   | { type: 'import-excel'; error: string }
   | { type: 'import-excel'; entries: CatalogImportEntry[] }
@@ -110,6 +111,7 @@ type MainToUiMessage =
   | { type: 'plugin-ready' }
   | { type: 'catalog-updated'; products: Product[] }
   | { type: 'catalog-error'; message: string }
+  | { type: 'clear-catalog-result'; cleared: boolean; message?: string }
   | { type: 'create-product-error'; message: string }
   | { type: 'import-result'; imported: number; skipped: SkippedCsvRow[]; error?: string }
   | { type: 'product-image'; id: string; bytes: Uint8Array | null }
@@ -141,7 +143,19 @@ function gridColumns(value: unknown): GridColumns {
   return value === 2 || value === 3 || value === 4 ? value : 2;
 }
 
-figma.showUI(__html__, {
+declare const SHEETJS_SOURCE: string;
+
+const SHEETJS_MARKER = '<!-- ECOM_FILL_XLSX -->';
+
+function pluginHtml(): string {
+  const html = __html__;
+  if (typeof SHEETJS_SOURCE !== 'string' || html.indexOf(SHEETJS_MARKER) === -1) {
+    return html;
+  }
+  return html.split(SHEETJS_MARKER).join('<script>\n' + SHEETJS_SOURCE + '\n</script>');
+}
+
+figma.showUI(pluginHtml(), {
   width: UI_WIDTH,
   height: UI_HEIGHT,
   themeColors: false,
@@ -193,6 +207,10 @@ function isUiMessage(value: unknown): value is UiToMainMessage {
 
   if (value.type === 'delete-product') {
     return typeof value.id === 'string';
+  }
+
+  if (value.type === 'clear-catalog') {
+    return true;
   }
 
   if (value.type === 'import-csv') {
@@ -667,6 +685,7 @@ declare function setTimeout(callback: () => void, delay: number): number;
 declare function clearTimeout(timeoutId: number): void;
 
 let importInFlight = false;
+let clearInFlight = false;
 let downloadResizeRequestId = 0;
 let pendingDownloadResize: {
   requestId: number;
@@ -1100,6 +1119,12 @@ async function downloadImportedImages(links: ImportedProductLink[]): Promise<voi
 }
 
 async function runCatalogImport(loadLinks: () => ImportedProductLink[]): Promise<void> {
+  if (clearInFlight) {
+    postImportResult(0, [], IMPORT_IN_PROGRESS_MESSAGE);
+    postToUi({ type: 'import-idle' });
+    return;
+  }
+
   if (importInFlight) {
     postImportResult(0, [], IMPORT_IN_PROGRESS_MESSAGE);
     return;
@@ -1215,6 +1240,39 @@ async function removeAnchor(productId: string): Promise<void> {
   anchor.locked = false;
   anchor.remove();
   library.locked = libraryWasLocked;
+}
+
+async function removeLibraryAnchors(): Promise<boolean> {
+  const library = await findLibrary();
+  if (!library) {
+    return true;
+  }
+
+  const anchors = library.children.filter((child) => {
+    return child.type === 'RECTANGLE' && child.getPluginData(PRODUCT_ID_KEY) !== '';
+  });
+  if (anchors.length === 0) {
+    return true;
+  }
+
+  const libraryWasLocked = library.locked;
+  library.locked = false;
+  let removedAll = true;
+  for (const anchor of anchors) {
+    if (anchor.removed) {
+      continue;
+    }
+    try {
+      anchor.locked = false;
+      anchor.remove();
+    } catch {
+      removedAll = false;
+    }
+  }
+  if (!library.removed) {
+    library.locked = libraryWasLocked;
+  }
+  return removedAll;
 }
 
 async function attachImage(productId: string, hash: string): Promise<{ rect: RectangleNode; created: boolean }> {
@@ -1486,6 +1544,11 @@ function createProduct(input: ProductInput): void {
     return;
   }
 
+  if (clearInFlight) {
+    postToUi({ type: 'catalog-error', message: 'Could not save the catalog.' });
+    return;
+  }
+
   const product: Product = {
     id: createProductId(),
     name,
@@ -1540,6 +1603,20 @@ async function createProductWithImage(input: ProductInput, bytes: Uint8Array): P
     anchor = await attachImage(productId, image.hash);
   } catch {
     postToUi({ type: 'create-product-error', message: 'Could not save the image.' });
+    return;
+  }
+
+  if (clearInFlight) {
+    try {
+      restoreAnchor(anchor.rect, null, anchor.created);
+    } catch {
+      try {
+        discardAnchorRect(anchor.rect);
+      } catch {
+        // The catalog clear owns the saved state. This new anchor could not be removed.
+      }
+    }
+    postToUi({ type: 'catalog-error', message: 'Could not save the catalog.' });
     return;
   }
 
@@ -1604,6 +1681,46 @@ async function deleteProduct(id: string): Promise<void> {
   }
 
   postToUi({ type: 'catalog-updated', products: nextProducts });
+}
+
+const CLEAR_ANCHOR_WARNING = 'The catalog was cleared, but some image anchors could not be removed.';
+
+async function clearCatalog(): Promise<void> {
+  if (importInFlight || clearInFlight) {
+    postToUi({ type: 'clear-catalog-result', cleared: false });
+    return;
+  }
+
+  clearInFlight = true;
+  try {
+    const products = readCatalog();
+    try {
+      writeCatalog([]);
+    } catch {
+      postToUi({ type: 'clear-catalog-result', cleared: false, message: 'Could not save the catalog.' });
+      return;
+    }
+
+    for (const product of products) {
+      clearManualImageEdit(product.id);
+    }
+
+    let anchorsCleared = true;
+    try {
+      anchorsCleared = await removeLibraryAnchors();
+    } catch {
+      anchorsCleared = false;
+    }
+
+    postToUi({ type: 'catalog-updated', products: [] });
+    if (anchorsCleared) {
+      postToUi({ type: 'clear-catalog-result', cleared: true });
+      return;
+    }
+    postToUi({ type: 'clear-catalog-result', cleared: true, message: CLEAR_ANCHOR_WARNING });
+  } finally {
+    clearInFlight = false;
+  }
 }
 
 let templateRequestId = 0;
@@ -2581,6 +2698,11 @@ figma.ui.onmessage = (message: unknown) => {
 
   if (message.type === 'generate-cards') {
     void generateCards(message.templateId, message.productIds, gridColumns(message.columns));
+    return;
+  }
+
+  if (message.type === 'clear-catalog') {
+    void clearCatalog();
     return;
   }
 

@@ -4,10 +4,10 @@
   "description": "Ecommerce catalog and product card generator for Figma",
   "main": "code.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/embed-sheetjs.js",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
-    "watch": "npm run build -- --watch"
+    "watch": "node scripts/embed-sheetjs.js --watch"
   },
   "author": "",
   "license": "",

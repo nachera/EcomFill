@@ -12,9 +12,6 @@
   "ui": "ui.html",
   "networkAccess": {
     "allowedDomains": ["*"],
-    "reasoning": "EcomFill downloads product images from the HTTPS URLs included in an imported CSV or Excel file.",
-    "devAllowedDomains": [
-      "https://httpbin.org"
-    ]
+    "reasoning": "EcomFill downloads product images from HTTPS URLs provided by users in CSV or Excel files. Image hosting domains vary by catalog and cannot be listed in advance. Images are downloaded directly into the user's Figma file and are not sent to external services."
   }
 }
